@@ -3,7 +3,7 @@
 The original `beads.js` remains unchanged for legacy OpenCode. The new
 `beads-autopilot.js` uses OpenCode's V2 server plugin API. It is a standalone
 server entry with no additional runtime npm dependencies and does not require MCP.
-The V2 package also exports a TUI companion and RPC for direct command results.
+The V2 package exports a TUI companion, an Electron Desktop 2.5.x GUI companion, and RPC for direct command results.
 
 ## Install
 
@@ -41,7 +41,7 @@ installed package. Remove or move any previously copied
 `beads-autopilot.js` files out of global/project plugin directories before
 using package installation, to avoid loading two copies.
 
-The package exports the V2 server plugin and its TUI companion; the legacy V1 file is excluded. No runtime npm dependencies
+The package exports the V2 server plugin and its TUI and Electron Desktop companions; the legacy V1 file is excluded. No runtime npm dependencies
 or npm registry publication are needed. Direct file discovery in
 `.opencode/plugins/` remains supported, but manually copied files do not
 automatically track GitHub. Do not copy the legacy V1 `beads.js` alongside it.
@@ -228,7 +228,7 @@ initiation, add a permission rule for action `beads_start`
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. The end-to-end smoke test passed on
   Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1 before v0.3.0.
-  The v0.4.0 changes have unit/subprocess coverage and were checked against
+  The v0.5.0 changes have unit/subprocess and mocked GUI host coverage and were checked against
   the v2.5.0 source; repeat the live smoke test for this release.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
@@ -242,7 +242,55 @@ instead of direct file discovery: `bdPath` (absolute executable path),
 apply; set options in the code only if needed. `BEADS_DISABLE_COMPACT=1` disables
 the compaction cursor hook.
 
-## Status and diagnostics (v0.4.0)
+## OpenCode Desktop 2.5.x (v0.5.0)
+
+This release targets the Electron GUI SDK at the upstream OpenCode **v2.5.0**
+tag. The server and TUI entries are unchanged in purpose. The package now
+exports a self-contained CommonJS GUI bundle via `./gui-experimental`.
+There is no extra npm build step and no separate package installation.
+The newer experimental native/Rune GUI host instead requires a TOML manifest;
+that incompatible host is not supported by this bundle.
+
+In Desktop, install/update the GitHub package as above in opencode.json(c),
+then restart the server and Desktop to load the updated GUI. In
+Settings > Extensions > Plugins verify Beads is enabled (if your build
+exposes this page). You do **not** need cli.json for Desktop.
+
+Open a project session and type `/beads-status` or `/beads-dashboard`.
+Alternatively use the Beads entry in the side-panel + menu, the command
+palette, or the Beads status pill above the composer. The dashboard shows:
+
+- the current run phase and owning session, epic, current issue title,
+  status and priority;
+- pending questions with their IDs and exact reply/permission syntax for
+  bd-board;
+- the monitor interval, last check, execution stage, and errors;
+- Initialize, Start, Pause, Resume, Stop and Refresh controls, plus the
+  last command result.
+
+The six original slash commands remain available. Direct Desktop commands
+use the project's authenticated server RPC, not a model turn; successful and
+failed commands report a toast and their result in the panel. Server-originated
+notices are also displayed for the routed session. The dashboard action
+`/beads-dashboard` is an unambiguous alternative if a host resolves matching
+server and client slash commands differently. Start without arguments prompts
+for the epic ID (and optional currently assigned issue). Mutation buttons
+respect run ownership and are disabled during an outstanding command.
+
+The dashboard refreshes its current session every 15 seconds (read-only:
+one bd show for the current task; no LLM). It stops polling on disconnect,
+session switch or plugin unload. This is separate from the server monitor's
+configurable pollIntervalMs; closing the panel does not stop the autopilot.
+Tasks and question comments remain plain text; reply in bd-board as described
+above. If a command times out, inspect actual state before retrying.
+
+Testing: `npm test` exercises the server, CJS package contract, a mocked
+v2.5.0 Desktop host, actual RPC payloads, stale response cancellation,
+notices and ownership controls. Run `npm run test:opencode` for the
+real server/bd smoke test. Manual live Desktop verification is still
+required on Windows; the test harness is not a running Electron app.
+
+## Status and diagnostics (v0.5.0)
 
 `/beads-status` uses a TUI-local slash command with a direct RPC result dialog in 0.4.0, rather than relying solely on an asynchronous notice. Other /beads commands use the same path. No model request is needed. The package exports `./tui` and OpenCode normally loads it beside
 the server component. If using a remote server or missing notifications,
@@ -255,9 +303,8 @@ add the same package to the TUI's `cli.json` plugins array:
 All commands also log their results on the OpenCode server. If RPC cannot be
 registered (e.g. old host or manually copied single file), output falls back
 to a non-resuming synthetic message and server log. Such messages are not
-guaranteed to be rendered immediately by OpenCode. Desktop has no dedicated
-GUI companion in this release. `beads_status` works independently of the TUI.
-The read-only `beads-autopilot/status` RPC and direct `beads-autopilot/command` RPC are available to API clients. If nothing is displayed, check whether the TUI companion actually loaded, explicitly configure the package in cli.json, and restart both server and TUI. A non-resuming synthetic notice can wait until the next session wake.
+guaranteed to be rendered immediately by OpenCode. The Desktop companion described below provides its own visible interface. `beads_status` works independently of either client.
+The read-only `beads-autopilot/status` and `beads-autopilot/dashboard` RPC methods and direct `beads-autopilot/command` RPC are available to API clients. If nothing is displayed, check whether the TUI companion actually loaded, explicitly configure the package in cli.json, and restart both server and TUI. A non-resuming synthetic notice can wait until the next session wake.
 
 Stages: `selecting`, `waiting_for_idle`, `dispatching`,
 `awaiting_delivery`, `awaiting_execution`, and the terminal/pause phase.

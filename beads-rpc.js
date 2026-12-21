@@ -7,6 +7,10 @@ export const BeadsRPC = Rpc.define({
       input:{type:"object",properties:{name:{type:"string"},sessionID:{type:"string"},text:{type:"string"}},required:["name","sessionID","text"],additionalProperties:false},
       output:{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false},
     },
+    dashboard:{
+      input:{type:"object",properties:{sessionID:{type:"string"}},required:["sessionID"],additionalProperties:false},
+      output:{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false},
+    },
     status:{
       input:{type:"object",additionalProperties:false},
       output:{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false},

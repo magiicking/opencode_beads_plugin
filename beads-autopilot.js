@@ -613,6 +613,24 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   return {
     init, start, resume, onEvent, snapshot, dispatch, poll,
     questions(id) { return structuredClone(questions.filter(q=>!id||q.task===id)); },
+    async dashboard(sessionID,signal) {
+      const before=snapshot();
+      let currentTask=null, detailError=null;
+      if(before.current) {
+        try {currentTask=brief(await bd.get(before.current,signal));}
+        catch(error) {detailError=String(error.message??error).slice(0,400);}
+      }
+      const run=snapshot();
+      if(before.current!==run.current || before.epicID!==run.epicID || before.sessionID!==run.sessionID) {
+        currentTask=null;detailError=null;
+      }
+      const pending=questions.filter(q=>unresolved(q)&&q.epic===run.epicID);
+      // The board is per worktree. Only the owning session can operate this run.
+      return {...run,ownsRun:run.sessionID===sessionID,currentTask,detailError,
+        pendingQuestions:pending.length,questions:pending.slice(0,100).map(q=>({
+          id:q.id,task:q.task,kind:q.kind,question:q.question,phase:q.phase,status:q.status,
+        }))};
+    },
     async ask(id, sessionID, kind, question, signal) {
       this.assertMutable(id,sessionID);
       if (!active() || state.current!==id || state.sessionID!==sessionID) throw Error("Ask requires the current autopilot task");
@@ -729,11 +747,11 @@ export default {
     if (!Array.isArray(extraGoalTools) || extraGoalTools.some(id => typeof id !== "string" || !id || id.startsWith("beads_")))
       throw new Error("extraGoalTools must be an array of non-Beads tool IDs");
     const goalIDs = [...new Set([...goalToolIDs, ...extraGoalTools])];
-    let notify, verifyNoGoal, status, runCommand;
+    let notify, verifyNoGoal, status, runCommand, readDashboard;
     if (ctx.rpc?.register) {
       try {
         const { BeadsRPC, NativeGoalRPC } = await import("./beads-rpc.js");
-        const registration = await ctx.rpc.register(BeadsRPC, {status:async () => ({text:JSON.stringify(status())}), command:async input=>({text:await runCommand(input.name,input.sessionID,input.text)})});
+        const registration = await ctx.rpc.register(BeadsRPC, {status:async () => ({text:JSON.stringify(status())}), command:async input=>({text:await runCommand(input.name,input.sessionID,input.text)}), dashboard:async input=>({text:JSON.stringify(await readDashboard(input.sessionID))})});
         notify = (sessionID, text) => registration.events.emit("notice", {sessionID,text});
         if (typeof ctx.rpc === "function" && goalMode !== "off") {
           verifyNoGoal = async sessionID => {
@@ -757,6 +775,11 @@ export default {
       pollIntervalMs:positive(ctx.options?.pollIntervalMs,15_000,3_600_000), notify, verifyNoGoal });
     status = () => ({...pilot.snapshot(), initialized:bd.initialized(), goalTools:goalMode});
     await pilot.init();
+    readDashboard=async sessionID=>{
+      const info=await ctx.session.get({sessionID});
+      if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,pluginVersion:"0.5.0"};
+    };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
       if (info.parentID || !samePath(info.location?.directory, directory))
@@ -783,6 +806,10 @@ export default {
     runCommand=async(name,sessionID,input="")=>{
       const entry=actions.get(name);
       if(!entry) throw Error("Unknown Beads command");
+      if(name!=="beads-status") {
+        const info=await ctx.session.get({sessionID});
+        if(info.parentID||!samePath(info.location?.directory,directory)) throw Error("Beads commands require a root session in this project");
+      }
       return entry.action(sessionID,input.trim());
     };
     await ctx.command.transform(editor=>{

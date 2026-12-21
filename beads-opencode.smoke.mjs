@@ -62,7 +62,7 @@ const model = createServer(async (req, res) => {
 
 try {
   await mkdir(plugin, { recursive: true });
-  for (const file of ["package.json", "beads-autopilot.js", "beads-rpc.js", "beads-tui.js"])
+  for (const file of ["package.json", "beads-autopilot.js", "beads-rpc.js", "beads-tui.js", "beads-desktop.cjs"])
     await cp(new URL(file, import.meta.url), join(plugin, file));
   execFileSync("git", ["init", "--quiet"], { cwd: directory });
   model.listen(0, "127.0.0.1");
@@ -119,7 +119,13 @@ try {
     const response = await api("/api/rpc/beads-autopilot/status?location[directory]=" + encodeURIComponent(directory), {input:{}});
     return JSON.parse(response.output.text);
   };
+  const dashboard = async () => {
+    const response = await api("/api/rpc/beads-autopilot/dashboard?location[directory]=" + encodeURIComponent(directory), {input:{sessionID:session.id}});
+    return JSON.parse(response.output.text);
+  };
   await command("beads-status");
+  assert.equal((await dashboard()).phase,"inactive");
+  assert.equal((await dashboard()).pluginVersion,"0.5.0");
   const enabled = await api("/api/plugin?location[directory]=" + encodeURIComponent(directory));
   assert.ok(enabled.data.some(item => item.id === "beads.autopilot"), JSON.stringify(enabled));
   assert.equal((await status()).initialized, false);
@@ -150,6 +156,7 @@ try {
   assert.equal((await bd.get(epic.id)).status, "open");
   await command("beads-status");
   assert.equal((await status()).phase, "completed");
+  assert.equal((await dashboard()).phase,"completed");
   console.log("OpenCode: plugin loaded, Beads initialized twice, model started autopilot via beads_start, two tasks closed in one session, epic left open.");
 } catch (error) {
   console.error(logs.replace(/server password \S+/g, "server password [redacted]")

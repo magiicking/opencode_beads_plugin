@@ -402,7 +402,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
     });
     const ctx={location:{directory:dir},options:{},rpc,storage:{async get(){},async set(){}},
       command:{async transform(fn){fn({add:c=>commands.set(c.name,c)})}},tool:{async transform(){}},
-      session:{async hook(){},async synthetic(msg){messages.push(msg)}},
+      session:{async hook(){},async get({sessionID}){return {id:sessionID,location:{directory:sessionID==="outside"?"elsewhere":dir}}},async synthetic(msg){messages.push(msg)}},
       event:{async *subscribe({signal}){await new Promise(r=>signal.addEventListener("abort",r,{once:true}))}}};
     const dispose=await server.setup(ctx);
     const stop=tui.setup({location:{directory:dir},client:{rpc:()=>({command:async input=>handlers.command(input),events:{on(_,fn){listener=fn;return ()=>listener=null}}})},
@@ -412,6 +412,10 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.equal(toasts.length,1);assert.equal(toasts[0].sessionID,S);
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
+      const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.5.0");
+      await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
+      await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();
       assert.match(dialogs[0].message,/inactive/);assert.equal(messages.length,0);
       listener({location:{directory:"elsewhere"},data:{sessionID:S,text:"other"}});
@@ -535,5 +539,32 @@ test("manual pause during comment query prevents reopening and wake",async()=>{
     f.bd.comments=async id=>{entered=true;await new Promise(r=>release=r);return old(id)};
     const poll=f.p.poll();await until(()=>entered);await f.p.commandPause(S);release();await poll;
     assert.equal(f.run().length,1);assert.equal(f.map.get(A).status,"blocked");
+  }finally{release?.();f.p.dispose()}
+});
+
+
+test("dashboard reads current priority and pending questions without scheduling or mutation",async()=>{
+  const f=fixture();try{
+    await start(f);
+    f.map.get(A).priority=1;
+    const d=await f.p.dashboard(S);assert.equal(d.currentTask.id,A);assert.equal(d.currentTask.priority,1);assert.equal(d.ownsRun,true);
+    const q=await f.p.ask(A,S,"permission","Allow migration?");
+    const pending=await f.p.dashboard("another");
+    assert.equal(pending.ownsRun,false);assert.equal(pending.pendingQuestions,1);
+    assert.deepEqual(pending.questions.map(x=>x.id),[q.question_id]);
+    assert.equal(f.run().length,1);assert.deepEqual(f.claims,[A]);
+    assert.equal(f.map.get(A).status,"blocked");
+  }finally{f.p.dispose()}
+});
+
+test("dashboard drops stale current task detail when task switches during query",async()=>{
+  const f=fixture();let release;
+  try{
+    await start(f);
+    const get=f.bd.get;let hold=true;
+    f.bd.get=async id=>{if(id===A&&hold){hold=false;await new Promise(r=>release=r)}return get(id)};
+    const request=f.p.dashboard(S);await until(()=>!!release);
+    f.map.get(A).status="closed";f.done();await until(()=>f.p.snapshot().current===B);
+    release();const d=await request;assert.equal(d.current,B);assert.equal(d.currentTask,null);
   }finally{release?.();f.p.dispose()}
 });
