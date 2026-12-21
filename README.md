@@ -2,12 +2,26 @@
 
 > **OpenCode 2.x / Beads AutoPilot:** This fork adds a V2-native plugin with
 > deterministic continuation, epic-scoped task selection, granular tools and
-> start/pause/resume/stop commands. See [installation and usage](AUTOPILOT.md).
+> start/pause/resume/stop commands, and on-demand project initialization.
+> Install using OpenCode V2:
+>
+> ```bash
+> opencode plugin add "github:magiicking/opencode_beads_plugin#main"
+> ```
+>
+> Then run `/beads-init` in your project (or ask the agent to call
+> `beads_init`). No restart is required after initialization. The GitHub
+> branch reference receives native package updates from main. See
+> [installation and usage](AUTOPILOT.md).
 > The original V1 integration below is retained unchanged.
 
 Integrates [Beads (bd)](https://github.com/steveyegge/beads) issue tracking with
 [OpenCode](https://github.com/anomalyco/opencode). This is the OpenCode equivalent
 of running `bd setup claude` for Claude Code.
+
+## Legacy V1 integration
+
+The following sections describe the original V1 file, not the V2 package.
 
 ## What It Does
 
@@ -211,4 +225,3 @@ bd setup opencode
   context. Verify the SDK client is available by checking OpenCode's plugin
   loading logs.
 - Ensure `@opencode-ai/plugin` is installed (check `.opencode/package.json`)
-

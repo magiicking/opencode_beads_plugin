@@ -44,14 +44,58 @@ const rows = value => {
 const samePath = (a, b) => typeof a === "string" && typeof b === "string" &&
   (process.platform === "win32" ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
 
-export function makeBd(directory, executable = "bd", timeout = 30_000) {
-  async function raw(args, signal) {
+export function makeBd(directory, executable = "bd", timeout = 30_000, requireWorkspace = false) {
+  const initialized = () => existsSync(join(directory, ".beads"));
+  let initializing = null;
+  async function invoke(args, signal) {
     // No shell interpolation; text values and IDs are individual argv entries.
-    const { stdout } = await exec(executable, args, {
-      cwd: directory, timeout, signal, windowsHide: true,
-      encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-    });
-    return stdout.trim();
+    try {
+      const { stdout } = await exec(executable, args, {
+        cwd: directory, timeout, signal, windowsHide: true,
+        encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+      });
+      return stdout.trim();
+    } catch (error) {
+      if (error.code === "ENOENT")
+        throw new Error("Beads executable not found: " + executable +
+          ". Install bd and make it available in the OpenCode server PATH.");
+      throw error;
+    }
+  }
+  async function raw(args, signal) {
+    signal?.throwIfAborted();
+    if (initializing) await initializing;
+    signal?.throwIfAborted();
+    if (requireWorkspace && !initialized())
+      throw new Error("Beads is not initialized in this project. Run /beads-init or call beads_init first.");
+    return invoke(args, signal);
+  }
+  async function initialize(signal) {
+    signal?.throwIfAborted();
+    if (!initializing) {
+      // Only explicit initialization can create a workspace. Never overwrite an
+      // existing .beads directory, even if its database is incomplete.
+      initializing = (async () => {
+        if (!existsSync(join(directory, ".git")))
+          throw new Error("Beads initialization requires the Git repository root (.git directory or worktree file).");
+        const alreadyInitialized = initialized();
+        if (!alreadyInitialized) {
+          await invoke(["init", "--quiet", "--skip-hooks", "--skip-agents"], signal);
+          if (!initialized()) throw new Error("bd init did not create .beads in this project.");
+        }
+        // Verify the store, not merely the existence of its directory.
+        let status;
+        try { status = JSON.parse(await invoke(["status", "--json"], signal)); }
+        catch (error) { throw new Error("Beads workspace verification failed: " + error.message +
+          ". Inspect bd status / bd doctor; initialization will not overwrite .beads."); }
+        if (!status || typeof status !== "object")
+          throw new Error("Unexpected bd status JSON; inspect the workspace manually.");
+        return { initialized: true, alreadyInitialized, directory };
+      })().finally(() => { initializing = null; });
+    }
+    const result = await initializing;
+    signal?.throwIfAborted();
+    return result;
   }
   async function json(args, signal) {
     const output = await raw([...args, "--json"], signal);
@@ -59,7 +103,7 @@ export function makeBd(directory, executable = "bd", timeout = 30_000) {
     catch { throw new Error("Invalid JSON from bd " + args[0]); }
   }
   return {
-    raw, json,
+    raw, json, initialize, initialized,
     async get(id, signal) {
       const result = await json(["show", idOf(id)], signal);
       const issues = rows(Array.isArray(result) ? result : [result]);
@@ -366,30 +410,44 @@ export default {
   id: "beads.autopilot",
   async setup(ctx) {
     const directory = ctx.location.directory;
-    if (!existsSync(join(directory, ".beads"))) return;
     const bd = makeBd(directory, ctx.options?.bdPath ?? "bd",
-      positive(ctx.options?.timeoutMs, 30_000, 300_000));
+      positive(ctx.options?.timeoutMs, 30_000, 300_000), true);
     const pilot = createAutopilot({ bd, storage:ctx.storage, session:ctx.session, directory,
       maxTurns:positive(ctx.options?.maxTurns, 100, 10000),
       maxAttempts:positive(ctx.options?.maxAttempts, 3, 100) });
     await pilot.init();
+    async function initializeForSession(sessionID, signal) {
+      const info = await ctx.session.get({ sessionID });
+      if (info.parentID || !samePath(info.location?.directory, directory))
+        throw new Error("Beads initialization requires a root session in this project directory.");
+      return bd.initialize(signal);
+    }
     await ctx.command.transform(editor => {
       const command = (name, description, action) => editor.add({ name, description, execute:async ({sessionID,prompt}) => {
         try { await action(sessionID, prompt.text.trim()); }
         catch (error) { await pilot.report(sessionID, String(error.message ?? error)); }
       } });
+      command("beads-init", "Initialize Beads in this repository without restarting OpenCode", async (sessionID, input) => {
+        if (input) throw new Error("Usage: /beads-init");
+        const result = await initializeForSession(sessionID);
+        await pilot.report(sessionID, JSON.stringify(result));
+      });
       command("beads-start", "Start autopilot: EPIC [CURRENT_IN_PROGRESS_TASK]", async (sessionID, input) => {
         const [epic, current, ...rest] = input.split(/\s+/);
         if (rest.length || !epic) throw new Error("Usage: /beads-start EPIC [CURRENT]");
+        if (!bd.initialized()) throw new Error("Beads is not initialized. Run /beads-init first.");
         await pilot.start(sessionID, epic, current || null);
       });
       command("beads-pause", "Pause automatic continuation", sessionID => pilot.commandPause(sessionID));
       command("beads-resume", "Resume a paused run", sessionID => pilot.resume(sessionID));
       command("beads-stop", "Stop automatic continuation", sessionID => pilot.commandPause(sessionID, true));
-      command("beads-status", "Show autopilot state", sessionID => pilot.report(sessionID, JSON.stringify(pilot.snapshot())));
+      command("beads-status", "Show autopilot state", sessionID => pilot.report(sessionID,
+        JSON.stringify({...pilot.snapshot(), initialized:bd.initialized()})));
     });
     await ctx.tool.transform(editor => {
       const tools = [
+        definition("beads_init", "Explicitly initialize Beads in the current Git repository when the user requests task tracking. Does not overwrite an existing workspace or install Git hooks.", {}, [],
+          (_, c) => initializeForSession(c.sessionID, c.signal)),
         definition("beads_get", "Get one Beads issue and its acceptance criteria by ID.", {id:string}, ["id"],
           ({id}, c) => bd.get(idOf(id), c.signal)),
         definition("beads_ready", "List ready unassigned tasks in an epic (compact summary).", {epic_id:string}, ["epic_id"],

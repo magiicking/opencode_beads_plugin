@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import plugin, { createAutopilot, inspectEpic, makeBd } from "./beads-autopilot.js";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, readFile, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -157,6 +157,7 @@ test("V2 plugin registers commands/tools and status without model generation", a
     tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})}},
     session:{
       async hook(name,fn){hooks.set(name,fn)},
+      async get({sessionID}){return {id:sessionID,location:{directory}}},
       async synthetic(msg){messages.push(msg)},
     },
     event:{async *subscribe({signal}){
@@ -165,20 +166,102 @@ test("V2 plugin registers commands/tools and status without model generation", a
     }},
   };
   try {
-    assert.equal(await plugin.setup(ctx),undefined);
-    assert.equal(commands.size,0);
-    await mkdir(join(directory,".beads"));
     const dispose=await plugin.setup(ctx);
     try {
-      assert.deepEqual([...commands.keys()],["beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
-      assert.equal(tools.size,11);
+      assert.deepEqual([...commands.keys()],["beads-init","beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
+      assert.equal(tools.size,12);
       assert.equal(tools.get("beads_get").options.codemode,false);
       assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
       assert.equal(hooks.has("prompt"),true);
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
       assert.equal(messages.length,1);assert.equal(messages[0].resume,false);
       assert.match(messages[0].text,/inactive/);
+      assert.match(messages[0].text,/"initialized":false/);
+      await assert.rejects(tools.get("beads_get").execute({id:A},{sessionID:S}),/not initialized/);
+      await mkdir(join(directory,".beads"));
+      await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
+      assert.match(messages.at(-1).text,/"initialized":true/);
     } finally {dispose()}
     await until(()=>subscriptionClosed);
   } finally {await rm(directory,{recursive:true,force:true})}
+});
+
+// Real child process with a mock Beads CLI: no network or Dolt required.
+async function fakeCLI(dir) {
+  const script=join(dir,"fake-bd");
+  await writeFile(script, "#!"+process.execPath+"\n"+`
+const fs = require("node:fs");
+const args=process.argv.slice(2);
+fs.appendFileSync("calls.jsonl",JSON.stringify(args)+"\\n");
+if(args[0]==="init"){
+  if(fs.existsSync(".beads"))process.exit(9);
+  fs.mkdirSync(".beads");
+  if(fs.existsSync("fail-init"))process.exit(3);
+  console.log("initialized");
+}else if(args[0]==="status"){
+  if(!fs.existsSync(".beads")||fs.existsSync("bad-store"))process.exit(7);
+  console.log(JSON.stringify({summary:{total_issues:0}}));
+}else if(args[0]==="show"){
+  console.log(JSON.stringify([{id:args[1],issue_type:"task",status:"open",title:"test"}]));
+}else process.exit(8);
+`);
+  await chmod(script,0o755);
+  return script;
+}
+const calls = async dir => (await readFile(join(dir,"calls.jsonl"),"utf8")).trim().split("\n").map(JSON.parse);
+
+test("explicit init is safe, idempotent and concurrent; tools work immediately", {skip:process.platform==="win32"},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"beads-init-"));
+  try{
+    await mkdir(join(dir,".git"));
+    const bd=makeBd(dir,await fakeCLI(dir),30000,true);
+    await assert.rejects(bd.get(A),/not initialized/);
+    const [a,b]=await Promise.all([bd.initialize(),bd.initialize()]);
+    assert.equal(a.initialized,true);assert.equal(b.initialized,true);
+    assert.equal((await bd.get(A)).id,A);
+    assert.equal((await bd.initialize()).alreadyInitialized,true);
+    const log=await calls(dir);
+    assert.deepEqual(log.filter(x=>x[0]==="init"),[["init","--quiet","--skip-hooks","--skip-agents"]]);
+    assert.deepEqual(log.filter(x=>x[0]==="status"),[["status","--json"],["status","--json"]]);
+  }finally{await rm(dir,{recursive:true,force:true})}
+});
+test("init rejects non-repository, missing executable and damaged workspace", {skip:process.platform==="win32"},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"beads-init-failure-"));
+  try{
+    const fake=await fakeCLI(dir),bd=makeBd(dir,fake,30000,true);
+    await assert.rejects(bd.initialize(),/Git repository root/);
+    await mkdir(join(dir,".git"));
+    await assert.rejects(makeBd(dir,join(dir,"not-installed"),30000,true).initialize(),/executable not found/);
+    await writeFile(join(dir,"bad-store"),"");
+    await mkdir(join(dir,".beads"));
+    await assert.rejects(bd.initialize(),/verification failed/);
+    assert.equal((await calls(dir)).filter(x=>x[0]==="init").length,0);
+  }finally{await rm(dir,{recursive:true,force:true})}
+});
+test("command and agent init are available before workspace exists and reuse live registration", {skip:process.platform==="win32"},async()=>{
+  const directory=await mkdtemp(join(tmpdir(),"beads-plugin-init-"));
+  const commands=new Map(),tools=new Map(),messages=[];
+  try{
+    await mkdir(join(directory,".git"));
+    const ctx={
+      location:{directory},options:{bdPath:await fakeCLI(directory)},
+      storage:{async get(){},async set(){}},
+      command:{async transform(fn){fn({add:c=>commands.set(c.name,c)})}},
+      tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})}},
+      session:{async hook(){},async get({sessionID}){return {id:sessionID,location:{directory},...(sessionID==="child"?{parentID:S}:{})}},async synthetic(msg){messages.push(msg)}},
+      event:{async *subscribe({signal}){await new Promise(r=>signal.addEventListener("abort",r,{once:true}))}}
+    };
+    const dispose=await plugin.setup(ctx);
+    try{
+      await assert.rejects(tools.get("beads_init").execute({},{sessionID:"child"}),/root session/);
+      await commands.get("beads-init").execute({sessionID:S,prompt:{text:""}});
+      assert.match(messages.at(-1).text,/"initialized":true/);
+      assert.equal(messages.at(-1).resume,false);
+      const result=await tools.get("beads_get").execute({id:A},{sessionID:S});
+      assert.equal(JSON.parse(result.content).id,A);
+      const existing=await tools.get("beads_init").execute({},{sessionID:S});
+      assert.equal(JSON.parse(existing.content).alreadyInitialized,true);
+      assert.equal((await calls(directory)).filter(x=>x[0]==="init").length,1);
+    }finally{dispose()}
+  }finally{await rm(directory,{recursive:true,force:true})}
 });

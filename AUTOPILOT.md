@@ -6,37 +6,65 @@ file with no npm dependencies and does not require MCP.
 
 ## Install
 
-Requirements: OpenCode 2.x with the V2 plugin API, Beads CLI (`bd`) on PATH,
-and an initialized Beads project (`bd init`, a `.beads/` directory). The
-plugin's command and tool registration is skipped in projects without Beads.
-The Beads CLI must support `list --parent --status all --limit 0 --json`,
+Requirements: OpenCode 2.x with the V2 plugin API and Beads CLI (`bd`)
+on PATH. Beads must support `list --parent --status all --limit 0 --json`,
 `ready --parent --unassigned --limit 0 --json`, and `update --claim`.
 
-Clone this fork and place **only** `beads-autopilot.js` in your project's
-`.opencode/plugins/` directory, or in your OpenCode global config's
-`plugins/` directory. Do not copy the legacy V1 `beads.js` alongside it.
-Restart OpenCode.
-
-Linux (run in your project):
+### Recommended: install directly from GitHub
 
 ```bash
-git clone https://github.com/magiicking/opencode_beads_plugin.git /tmp/opencode-beads-plugin
-mkdir -p .opencode/plugins
-cp /tmp/opencode-beads-plugin/beads-autopilot.js .opencode/plugins/
+opencode plugin add "github:magiicking/opencode_beads_plugin#main"
+opencode plugin list
 ```
 
-Windows PowerShell (run in your project):
+Alternatively add the following entry to the `plugins` array of your global
+or project OpenCode V2 configuration (preserve other existing entries):
 
-```powershell
-git clone https://github.com/magiicking/opencode_beads_plugin.git "$env:TEMP\opencode-beads-plugin"
-New-Item -ItemType Directory -Force .opencode\plugins | Out-Null
-Copy-Item "$env:TEMP\opencode-beads-plugin\beads-autopilot.js" .opencode\plugins\beads-autopilot.js
+```json
+{
+  "plugins": ["github:magiicking/opencode_beads_plugin#main"]
+}
 ```
 
-If cloning again, reuse/update the existing clone instead of cloning on top of it.
+The branch reference follows `main`, rather than a fixed commit. The native
+OpenCode package manager checks for updates at startup and periodically
+(every 24 hours); to request an update explicitly:
+
+```bash
+opencode plugin update "github:magiicking/opencode_beads_plugin#main"
+```
+
+See [OpenCode plugin installation](https://opencode.ai/docs/plugins/) for
+package management. Restart OpenCode's service if necessary to load a newly
+installed package. Remove or move any previously copied
+`beads-autopilot.js` files out of global/project plugin directories before
+using package installation, to avoid loading two copies.
+
+The package exports only the V2 server plugin. No runtime npm dependencies
+or npm registry publication are needed. Direct file discovery in
+`.opencode/plugins/` remains supported, but manually copied files do not
+automatically track GitHub. Do not copy the legacy V1 `beads.js` alongside it.
+
+### Initialize a project on demand
+
+Commands and tools are registered even when Beads is not initialized. Merely
+opening OpenCode does not invoke `bd` or create a Beads database.
+
+In the root session of a Git repository, run `/beads-init`, or ask the agent
+to use `beads_init`. The plugin runs
+`bd init --quiet --skip-hooks --skip-agents` only if `.beads/` does not
+exist, then verifies it using `bd status --json`. It does not install Git
+hooks or agent instruction files. Beads itself may create its normal project
+metadata. Existing workspaces are verified, not reinitialized; if verification
+fails, diagnose the existing workspace instead of deleting it.
+
+The other tools and autopilot can be used immediately without restarting
+OpenCode. If you initialize the project yourself with `bd init`, the plugin
+also recognizes it without a restart.
 
 ## Workflow
 
+0. If needed, run `/beads-init` (or ask the agent to call `beads_init`).
 1. Ask the agent to create a Beads epic and child tasks with acceptance
    criteria and dependencies. Or create them yourself:
    ```bash
@@ -60,8 +88,9 @@ Commands:
 
 | Command | Effect |
 |---|---|
+| `/beads-init` | Initialize Beads in the current Git project, or verify its existing workspace. |
 | `/beads-start EPIC [CURRENT]` | Start. Optional CURRENT explicitly selects an existing in-progress child task. |
-| `/beads-status` | Read the saved run cursor and reason for pause. |
+| `/beads-status` | Read whether the workspace directory exists, the saved run cursor and reason for pause. |
 | `/beads-pause` | Prevent future continuation. Does not abort a running reply. |
 | `/beads-resume` | Resume a paused run in its original session; reset turn/attempt counters. |
 | `/beads-stop` | Stop the run; does not release claims or abort an existing reply. |
@@ -79,6 +108,7 @@ unclaimed, or closed by the scheduler.
 
 The agent gets focused, schema-validated tools, not a generic rewrite API:
 
+- `beads_init()` (explicit, idempotent project initialization)
 - `beads_create_epic(title, description)`
 - `beads_add(epic_id, title, description)`
 - `beads_depend(id, blocker_id)` (planning only)
@@ -121,7 +151,7 @@ active epic. Existing shell/other MCP tools are not sandboxed by this plugin.
 - `bd` is launched directly with an argv array, explicit working directory,
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. Test status: isolated Node tests
-  with mocked Beads/OpenCode, plus a real child-process argv test. The exact
+  with mocked Beads/OpenCode, plus subprocess tests for CLI arguments, initialization, concurrency, and error handling. The exact
   OpenCode 2.5.0 / installed Beads combination still needs a live smoke test.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
@@ -137,7 +167,8 @@ the compaction cursor hook.
 ## Tests
 
 ```bash
-node --test beads-autopilot.test.mjs
+npm test
+npm pack --dry-run
 ```
 
 API references: [OpenCode V2 server plugins](https://opencode.ai/docs/build/plugins/server/),
