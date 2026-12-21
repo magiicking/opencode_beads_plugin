@@ -14,14 +14,19 @@ function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,
   const map = new Map([[E,epic(E)],...[...items,...Object.values(nested).flat()].map(x=>[x.id,x])]);
   const children = new Map([[E,items.map(x=>x.id)],...Object.entries(nested).map(([id,list])=>[id,list.map(x=>x.id)])]);
   const sent=[], claims=[], errors=[];
-  let saved=stored;
+  let saved=stored;const data=new Map(), comments=new Map();let commentSeq=0;
   const bd = {
     async get(id) {const i=map.get(id);if (!i) throw Error("not found");return {...i};},
     async children(id) {return (children.get(id)||[]).map(id=>({...map.get(id)}));},
     async ready() {return (ready || [...map.keys()]).map(id=>map.get(id)||task(id)).filter(i=>i.status==="open"&&!i.assignee).map(i=>({...i}));},
+    async comments(id) {return structuredClone(comments.get(id)||[]);},
+    async comment(id,text) {const c={id:++commentSeq,text,author:"local"};if(!comments.has(id))comments.set(id,[]);comments.get(id).push(c);return c;},
+    async waitingStatus(){return "blocked";},
+    async setWaiting(id,status,assignee){const i=map.get(id);assert.equal(i.assignee,assignee);i.status=status;i.assignee="";i.labels=["waiting-for-user"];},
+    async resolveWaiting(id,status,approved){const i=map.get(id);assert.equal(i.status,status);assert.equal(i.assignee,"");i.status=approved?"open":"blocked";i.labels=[];},
     async claim(id) {const i=map.get(id);if (i.status!=="open"||i.assignee) throw Error("claim refused");claims.push(id);i.status="in_progress";i.assignee="agent";},
   };
-  const storage = {async get(){return saved},async set(_,v){saved=structuredClone(v)}};
+  const storage = {async get(k){return k.startsWith("run:")?saved:data.get(k)},async set(k,v){if(k.startsWith("run:"))saved=structuredClone(v);else data.set(k,structuredClone(v))}};
   const session = {
     async get({sessionID}) {return {id:sessionID,location:{directory:process.cwd()},...(sessionID==="child"?{parentID:S}:{})};},
     async wait(){},
@@ -63,7 +68,7 @@ test("same task receives bounded retries and is not reclaimed",async()=>{
 });
 test("blocked task, no ready task, and empty epic do not report completion",async()=>{
   for(const f of [fixture({items:[task(A,"blocked")]}),fixture({items:[]})]){
-    try{await start(f);assert.equal(f.p.snapshot().phase,"paused");assert.equal(f.run().length,0)}finally{f.p.dispose()}
+    try{await start(f);assert.equal(f.p.snapshot().phase,f.map.has(A)?"waiting_for_tasks":"paused");assert.equal(f.run().length,0)}finally{f.p.dispose()}
   }
 });
 test("explicit in-progress task is not stolen or re-claimed; reassignment pauses",async()=>{
@@ -146,7 +151,7 @@ test("argv runner rejects flag-shaped IDs and never evaluates a shell",async()=>
     const payload="a; echo injected";
     const result=await runner.raw(["-e","console.log(JSON.stringify(process.argv[1]))",payload]);
     assert.equal(JSON.parse(result),payload);
-    await assert.rejects(runner.json(["-e","console.log('not json')","--"]),/Invalid JSON/);
+    await assert.rejects(runner.json(["-e","console.log('not json')","dummy"]),/Invalid JSON/);
   }finally{await rm(dir,{recursive:true,force:true})}
 });
 
@@ -172,7 +177,7 @@ test("V2 plugin registers commands/tools and status without model generation", a
     const dispose=await plugin.setup(ctx);
     try {
       assert.deepEqual([...commands.keys()],["beads-init","beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
-      assert.equal(tools.size,14);
+      assert.equal(tools.size,20);
       assert.equal(tools.get("beads_get").options.codemode,false);
       assert.equal(tools.get("beads_start").options.codemode,false);
       assert.deepEqual(tools.get("beads_start").input.required,["epic_id"]);
@@ -389,7 +394,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
     const server=(await import(pathToFileURL(join(dir,"beads-autopilot.js")))).default;
     const tui=(await import(pathToFileURL(join(dir,"beads-tui.js")))).default;
     const commands=new Map(),toasts=[],messages=[];
-    let listener,handlers;
+    let listener,handlers,keymap;const dialogs=[];
     const rpc=Object.assign(()=>({get:async()=>null}),{
       async register(def,impl){assert.equal(def.id,"beads-autopilot");handlers=impl;return {events:{emit:async(name,data)=>{
         assert.equal(name,"notice");listener?.({location:{directory:dir},data});
@@ -400,15 +405,135 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       session:{async hook(){},async synthetic(msg){messages.push(msg)}},
       event:{async *subscribe({signal}){await new Promise(r=>signal.addEventListener("abort",r,{once:true}))}}};
     const dispose=await server.setup(ctx);
-    const stop=tui.setup({location:{directory:dir},client:{rpc:()=>({events:{on(_,fn){listener=fn;return ()=>listener=null}}})},
-      ui:{toast:{show:opts=>toasts.push(opts)}}});
+    const stop=tui.setup({location:{directory:dir},client:{rpc:()=>({command:async input=>handlers.command(input),events:{on(_,fn){listener=fn;return ()=>listener=null}}})},
+      keymap:{layer:fn=>keymap=fn()},ui:{router:{current:()=>({type:"session",sessionID:S})},dialog:{alert:async opts=>dialogs.push(opts)},toast:{show:opts=>toasts.push(opts)}}});
     try{
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
       assert.equal(toasts.length,1);assert.equal(toasts[0].sessionID,S);
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
+      await keymap.commands.find(c=>c.slash.name==="beads-status").run();
+      assert.match(dialogs[0].message,/inactive/);assert.equal(messages.length,0);
       listener({location:{directory:"elsewhere"},data:{sessionID:S,text:"other"}});
       assert.equal(toasts.length,1);
     }finally{stop();dispose()}
   }finally{await rm(dir,{recursive:true,force:true})}
+});
+
+test("ask releases assignment, continues other work in same session, then resumes from ordinary reply",async()=>{
+  const f=fixture();try{
+    await start(f);
+    await f.bd.comment(A,"old answer before question");
+    const q=await f.p.ask(A,S,"question","Which DB?");
+    assert.equal(q.status,"waiting_for_user");
+    assert.equal(f.map.get(A).status,"blocked");assert.equal(f.map.get(A).assignee,"");
+    assert.throws(()=>f.p.assertMutable(A,S),/awaiting/);
+    await f.p.poll();assert.equal(f.run().length,1);
+    f.done();await until(()=>f.run().length===2);assert.deepEqual(f.claims,[A,B]);
+    await f.bd.comment(A,"[beads-agent] not a reply");
+    await f.p.poll();assert.equal(f.map.get(A).status,"blocked");
+    await f.bd.comment(A,"PostgreSQL");
+    await f.p.poll();assert.equal(f.map.get(A).status,"open");assert.equal(f.run().length,2);
+    f.map.get(B).status="closed";f.done();await until(()=>f.run().length===3);
+    assert.deepEqual(f.claims,[A,B,A]);assert.equal(f.run()[2].sessionID,S);
+    assert.equal(f.p.questions(A)[0].reply.text,"PostgreSQL");
+    await f.p.poll();assert.equal(f.run().length,3);
+  }finally{f.p.dispose()}
+});
+test("permission requires explicit matching token, no LLM while waiting, duplicates are inert",async()=>{
+  const f=fixture({items:[task(A)]});try{
+    await start(f);const q=await f.p.ask(A,S,"permission","May I migrate?");
+    f.done();await until(()=>f.p.snapshot().phase==="waiting_for_user");
+    for(const text of ["yes","@agent reply "+q.question_id+" yes","@agent approve wrong","[beads-agent] @agent approve "+q.question_id]){
+      await f.bd.comment(A,text);await f.p.poll();assert.equal(f.map.get(A).status,"blocked");
+    }
+    assert.equal(f.run().length,1);
+    await f.bd.comment(A,"@agent approve "+q.question_id);
+    await f.p.poll();await until(()=>f.run().length===2);
+    await f.bd.comment(A,"@agent approve "+q.question_id);
+    await f.p.poll();assert.equal(f.run().length,2);
+    assert.equal(f.p.questions(A)[0].phase,"answered");
+  }finally{f.p.dispose()}
+});
+test("denial stays blocked and does not wake; pause and stop never auto-resume",async()=>{
+  for(const mode of ["deny","pause","stop"]){
+    const f=fixture({items:[task(A)]});try{
+      await start(f);const q=await f.p.ask(A,S,"permission","May I migrate?");
+      f.done();await until(()=>f.p.snapshot().phase==="waiting_for_user");
+      if(mode!=="deny") await f.p.commandPause(S,mode==="stop");
+      await f.bd.comment(A,"@agent "+(mode==="deny"?"deny":"approve")+" "+q.question_id);
+      await f.p.poll();await sleep(20);
+      assert.equal(f.run().length,1);assert.equal(f.map.get(A).status,"blocked");
+      if(mode==="deny") assert.equal(f.p.questions(A)[0].phase,"denied");
+    }finally{f.p.dispose()}
+  }
+});
+test("manual dependencies and priorities are reevaluated without interrupting an execution",async()=>{
+  const f=fixture({items:[task(A),task(B),task("proj-c")]});try{
+    await start(f);f.map.get("proj-c").priority=0;
+    await f.p.poll();assert.equal(f.run().length,1);
+    f.map.get(A).status="closed";f.done();await until(()=>f.run().length===2);assert.equal(f.p.snapshot().current,"proj-c");
+  }finally{f.p.dispose()}
+});
+test("waiting run wakes for manually available work, paused run does not",async()=>{
+  const f=fixture({items:[task(A,"blocked")]});try{
+    await start(f);assert.equal(f.p.snapshot().phase,"waiting_for_tasks");
+    f.map.get(A).status="open";await f.p.poll();await until(()=>f.run().length===1);assert.deepEqual(f.claims,[A]);
+  }finally{f.p.dispose()}
+});
+test("question ledger survives restart, old replies are not reused",async()=>{
+  const f=fixture({items:[task(A)]});let p;
+  try{
+    await start(f);const q=await f.p.ask(A,S,"question","Which DB?");
+    f.done();await until(()=>f.p.snapshot().phase==="waiting_for_user");f.p.dispose();
+    p=createAutopilot({bd:f.bd,storage:f.storage,session:f.session,directory:process.cwd(),log:{error:()=>{}}});
+    await p.init();assert.equal(p.snapshot().phase,"paused");assert.equal(p.questions(A)[0].id,q.question_id);
+    await f.bd.comment(A,"SQLite");await p.poll();assert.equal(f.map.get(A).status,"blocked");
+    await p.resume(S);await until(()=>p.snapshot().phase==="running");assert.equal(f.map.get(A).status,"in_progress");
+    assert.equal(p.questions(A)[0].reply.text,"SQLite");
+  }finally{p?.dispose();f.p.dispose()}
+});
+
+test("reply already received when asking turn ends does not pause on unassigned task",async()=>{
+ const f=fixture({items:[task(A)]});try{await start(f);await f.p.ask(A,S,"question","Which DB?");await f.bd.comment(A,"SQLite");f.done();await until(()=>f.run().length===2);assert.deepEqual(f.claims,[A,A]);}finally{f.p.dispose()}
+});
+
+test("guarded question CLI uses explicit arguments, no interpolated shell, validates stable IDs",{skip:process.platform==="win32"},async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"beads-async-cli-"));
+  try{
+    const exe=join(dir,"fake-bd");
+    await writeFile(exe,"#!"+process.execPath+"\n"+`
+const fs=require("node:fs");
+const args=process.argv.slice(2);
+fs.appendFileSync("calls.jsonl",JSON.stringify(args)+"\\n");
+if(args[0]==="comments"&&args[1]==="add")console.log(JSON.stringify({id:"c1",text:args[5]}));
+else if(args[0]==="comments")console.log(JSON.stringify([{id:"c1",text:"hello"}]));
+else if(args[0]==="update")console.log("{}");
+else if(args[0]==="statuses")console.log(JSON.stringify({custom_statuses:[{name:"waiting_for_user",category:"frozen"}]}));
+else process.exit(8);
+`);
+    await chmod(exe,0o755);
+    const bd=makeBd(dir,exe,30000,false,true);
+    assert.equal(await bd.waitingStatus(),"waiting_for_user");
+    await bd.comment(A,"--dangerous-looking; not a shell");
+    assert.equal((await bd.comments(A))[0].id,"c1");
+    await bd.setWaiting(A,"blocked","agent");
+    await bd.resolveWaiting(A,"blocked",true);
+    const args=await calls(dir);
+    assert.deepEqual(args[1],["comments","add",A,"--json","--","--dangerous-looking; not a shell"]);
+    assert.ok(args[3].includes("--if-assignee=agent"));assert.ok(args[3].includes("--assignee="));
+    assert.ok(args[4].includes("--if-status=blocked"));assert.ok(args[4].includes("--remove-label=waiting-for-user"));
+  }finally{await rm(dir,{recursive:true,force:true})}
+});
+test("manual pause during comment query prevents reopening and wake",async()=>{
+  const f=fixture({items:[task(A)]});let release;
+  try{
+    await start(f);const q=await f.p.ask(A,S,"question","Question?");
+    f.done();await until(()=>f.p.snapshot().phase==="waiting_for_user");
+    await f.bd.comment(A,"@agent reply "+q.question_id+" answer");
+    const old=f.bd.comments;let entered=false;
+    f.bd.comments=async id=>{entered=true;await new Promise(r=>release=r);return old(id)};
+    const poll=f.p.poll();await until(()=>entered);await f.p.commandPause(S);release();await poll;
+    assert.equal(f.run().length,1);assert.equal(f.map.get(A).status,"blocked");
+  }finally{release?.();f.p.dispose()}
 });

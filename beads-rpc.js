@@ -3,6 +3,10 @@ import { Rpc } from "@opencode/plugin/rpc";
 export const BeadsRPC = Rpc.define({
   id: "beads-autopilot",
   methods: {
+    command:{
+      input:{type:"object",properties:{name:{type:"string"},sessionID:{type:"string"},text:{type:"string"}},required:["name","sessionID","text"],additionalProperties:false},
+      output:{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false},
+    },
     status:{
       input:{type:"object",additionalProperties:false},
       output:{type:"object",properties:{text:{type:"string"}},required:["text"],additionalProperties:false},

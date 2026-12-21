@@ -33,7 +33,7 @@ const model = createServer(async (req, res) => {
       const task = tasks[closed.length];
       assert.ok(task);
       assert.ok(serializedLast.includes("execute task " + task.id + "."));
-      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 14);
+      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 20);
       delta = { tool_calls: [{ index: 0, id: "call_" + task.id, type: "function",
         function: { name: "beads_close", arguments: JSON.stringify({ id: task.id, reason: "Smoke test" }) } }] };
       finish = "tool_calls";
@@ -132,6 +132,18 @@ try {
   epicID = epic.id;
   tasks.push(await bd.create("First", "Smoke test", "task", epic.id));
   tasks.push(await bd.create("Second", "Smoke test", "task", epic.id));
+  // Real CLI compatibility for comments, labels, guarded assignment/state changes.
+  const probe=await bd.create("Waiting protocol probe","Not part of autopilot epic","task");
+  await bd.claim(probe.id);
+  const assigned=await bd.get(probe.id);
+  const question=await bd.comment(probe.id,"[beads-agent question smoke] Which setting?");
+  assert.ok((await bd.comments(probe.id)).some(c=>String(c.id)===String(question.id)));
+  await bd.setWaiting(probe.id,"blocked",assigned.assignee);
+  const waiting=await bd.get(probe.id);
+  assert.equal(waiting.status,"blocked");assert.ok(!waiting.assignee);assert.ok(waiting.labels.includes("waiting-for-user"));
+  await bd.resolveWaiting(probe.id,"blocked",true);
+  assert.equal((await bd.get(probe.id)).status,"open");
+  await bd.close(probe.id,"Protocol probe completed");
   await api(path + "/prompt", { text: "Start autopilot for " + epic.id });
   await until(async () => (await status()).phase === "completed", "autopilot completion");
   assert.deepEqual(closed, tasks.map(task => task.id));

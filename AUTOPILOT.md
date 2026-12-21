@@ -3,12 +3,12 @@
 The original `beads.js` remains unchanged for legacy OpenCode. The new
 `beads-autopilot.js` uses OpenCode's V2 server plugin API. It is a standalone
 server entry with no additional runtime npm dependencies and does not require MCP.
-The V2 package also exports a TUI notice listener and a read-only RPC.
+The V2 package also exports a TUI companion and RPC for direct command results.
 
 ## Install
 
 Requirements: OpenCode 2.x with the V2 plugin API and Beads CLI (`bd`)
-on PATH. Beads must support `list --parent --status all --limit 0 --json`,
+on PATH. For async questions use Beads 1.4.1+ (guarded updates, stable comment IDs). Beads must support `list --parent --status all --limit 0 --json`,
 `ready --parent --unassigned --limit 0 --json`, and `update --claim`.
 
 ### Recommended: install directly from GitHub
@@ -88,8 +88,7 @@ also recognizes it without a restart.
    or `beads_block`. On successful execution completion the plugin reads Beads
    and continues only after its own inbox item is delivered and that execution
    succeeds, without invoking a second model or rewriting a goal.
-5. The plugin pauses if work is blocked or already assigned, or if a safety
-   limit or error occurs. After all work items close, the user reviews and
+5. The plugin waits for new ready tasks or user replies if nothing is available. Safety limits, errors and manual pauses still stop continuation. After all work items close, the user reviews and
    closes the epic manually.
 
 Commands:
@@ -109,8 +108,63 @@ or move also pauses it. A message accepted by OpenCode before the pause may
 already be queued; use OpenCode's own interrupt/queue controls if necessary.
 After a restart, persisted state is **paused**, never automatically resumed.
 To continue from another session, explicitly start the epic with the current
-in-progress task ID if appropriate. No Beads issue is automatically reopened,
-unclaimed, or closed by the scheduler.
+in-progress task ID if appropriate. Only a task explicitly released with beads_ask_user can be automatically reopened after its matching answer; ordinary blocked tasks are not reopened.
+
+## Asynchronous developer workflow (v0.4.0)
+
+The agent can call `beads_ask_user(id, kind, question)`, where kind is
+`question` or `permission`. The plugin writes a marked comment with a unique
+question ID, persists the comment cursor, atomically changes the issue from
+in_progress to blocked and clears its assignee. It adds the
+`waiting-for-user` label. The agent should finish the current turn; the
+scheduler takes the next ready task only after the current execution finishes.
+
+In **bd-board**, open the task, select Comments and reply:
+
+- Ordinary question: type the answer as a new comment, or
+  `@agent reply QUESTION_ID your answer`. A plain new non-agent comment is
+  treated as an answer to the sole outstanding ordinary question.
+- Permission: use **`@agent approve QUESTION_ID`** or
+  **`@agent deny QUESTION_ID`**, optionally with an explanation. A plain
+  "yes", unrelated comment, old comment, or agent-marked comment is not approval.
+- A denial leaves the issue blocked and will not be automatically retried.
+  An unresolved or denied question cannot be overridden by the agent's
+  beads_unblock. To change a denial, review the run with the user rather than
+  automatically interpreting additional comments.
+
+The 15-second monitor (configure `pollIntervalMs`) checks unanswered questions
+and fresh ready work with bd only. There are no additional LLM calls for polling.
+It can record and reopen an answered waiting issue while another task is
+running; it does not interrupt that task. The next selection rechecks priorities,
+dependency eligibility and assignments. The same OpenCode session works on
+the selected task and reads the answers with `beads_comments`. When there
+are no ready tasks, the run enters `waiting_for_user` or
+`waiting_for_tasks` instead of spinning. Manual pause/stop or interruption
+disarms the monitor; after a server restart explicitly resume the saved run.
+
+Beads supports custom statuses (`bd statuses --json`), but bd-board maps
+custom wip statuses to In progress and frozen/unspecified statuses to Open,
+not a separate waiting column. Defaulting to blocked + waiting-for-user
+keeps cards out of those misleading columns. If you have configured
+`waiting_for_user:frozen` (or wip/unspecified) in the existing project's
+custom statuses and prefer its badge, opt into `nativeWaitingStatus: true`.
+The plugin never modifies your status configuration. It falls back to blocked
+if the custom status is unavailable.
+
+Do not drag a pending question to Open or remove its waiting label; reply
+instead. Manual edits to status/assignment are not overwritten. If changed,
+restore the recorded waiting status, label and empty assignee to process the
+reply. Partial failures are surfaced via monitorError and the ledger; an
+incomplete comment post may need manual review. Comments must have unique
+stable IDs. Old comments and processed IDs are persisted; the answer is
+recorded before reopening, so a replay cannot repeatedly reopen a task.
+
+This is a workflow protocol, **not an authorization boundary**: anyone who can
+write Beads comments or run arbitrary shell commands could forge a reply.
+OpenCode's real permission system still applies. The plugin does not approve
+OpenCode permission requests or treat board text as system instructions.
+Only questions issued by this plugin are automatically monitored; freeform
+comments on unrelated tasks do not trigger inference.
 
 ## Native tools
 
@@ -130,6 +184,12 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_close(id, reason)`
 - `beads_block(id, reason)`
 - `beads_note(id, note)` (appends, never replaces the description)
+- `beads_ask_user(id, kind, question)`
+- `beads_comment(id, text)` (agent-marked)
+- `beads_comments(id)` (comments and recorded replies)
+- `beads_pending_questions(id?, include_resolved?)`
+- `beads_update(id, title?, description?, acceptance?, priority?)` (only supplied fields)
+- `beads_unblock(id)` (ordinary blocked task, subject to ownership; not a pending or denied question)
 - `beads_prime()` (optional workflow context)
 
 While a run is active, status-changing native tools can modify only its current
@@ -144,8 +204,7 @@ initiation, add a permission rule for action `beads_start`
 
 ## Design choices and limits
 
-- All task state resides in Beads; the plugin stores only a session-bound run
-  cursor and counters in OpenCode plugin storage.
+- Task state resides in Beads; the plugin stores the run cursor, counters and the durable question/reply ledger in OpenCode plugin storage.
 - The model receives one short task-ID continuation, not a regenerated goal or
   task graph. It retains its existing session, model and agent. The context hook adds only a short current-task reminder and removes
   configured conflicting Goal tools from outgoing requests; the compaction
@@ -160,8 +219,7 @@ initiation, add a permission rule for action `beads_start`
   task without closing it, 30 seconds per Beads command, and one hour waiting
   for the active OpenCode execution to become idle. These are bounded
   safeguards, not a detector of whether code actually changed. Explicit
-  `/beads-resume` resets the counters. A blocked current task pauses the run;
-  use Beads to resolve it or start again to work on another ready task.
+  `/beads-resume` resets the counters. A blocked current task yields to other ready work. Ordinary blockers remain unchanged in Beads.
 - Errors, malformed CLI JSON, claim failures and assignment changes pause the
   run. External Beads modifications can still race with any process, so use
   one autopilot per project/worktree; distributed locking across independent
@@ -170,7 +228,7 @@ initiation, add a permission rule for action `beads_start`
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. The end-to-end smoke test passed on
   Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1 before v0.3.0.
-  The v0.3.0 changes have unit/subprocess coverage and were checked against
+  The v0.4.0 changes have unit/subprocess coverage and were checked against
   the v2.5.0 source; repeat the live smoke test for this release.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
@@ -180,14 +238,13 @@ initiation, add a permission rule for action `beads_start`
 Advanced V2 package plugin options, if loading via a configured plugin package
 instead of direct file discovery: `bdPath` (absolute executable path),
 `timeoutMs`, `maxTurns`, `maxAttempts`, `waitTimeoutMs` (1–86,400,000 ms; default
-3,600,000), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
+3,600,000), `pollIntervalMs` (default 15,000), `nativeWaitingStatus` (default false), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
 apply; set options in the code only if needed. `BEADS_DISABLE_COMPACT=1` disables
 the compaction cursor hook.
 
-## Status and diagnostics (v0.3.0)
+## Status and diagnostics (v0.4.0)
 
-`/beads-status` shows a TUI notification, without asking the model for a
-response. The package exports `./tui` and OpenCode normally loads it beside
+`/beads-status` uses a TUI-local slash command with a direct RPC result dialog in 0.4.0, rather than relying solely on an asynchronous notice. Other /beads commands use the same path. No model request is needed. The package exports `./tui` and OpenCode normally loads it beside
 the server component. If using a remote server or missing notifications,
 add the same package to the TUI's `cli.json` plugins array:
 
@@ -200,13 +257,12 @@ registered (e.g. old host or manually copied single file), output falls back
 to a non-resuming synthetic message and server log. Such messages are not
 guaranteed to be rendered immediately by OpenCode. Desktop has no dedicated
 GUI companion in this release. `beads_status` works independently of the TUI.
-The read-only `beads-autopilot/status` RPC is available to API clients.
+The read-only `beads-autopilot/status` RPC and direct `beads-autopilot/command` RPC are available to API clients. If nothing is displayed, check whether the TUI companion actually loaded, explicitly configure the package in cli.json, and restart both server and TUI. A non-resuming synthetic notice can wait until the next session wake.
 
 Stages: `selecting`, `waiting_for_idle`, `dispatching`,
 `awaiting_delivery`, `awaiting_execution`, and the terminal/pause phase.
 The initial selection uses phase `starting`; phase `running` is published
-only after successful claim verification. An empty or blocked epic pauses
-rather than returning a misleading running state. The server logs transitions,
+only after successful claim verification. An empty epic pauses; a blocked/assigned epic waits in waiting_for_tasks or waiting_for_user rather than returning a misleading running state. The server logs transitions,
 claims, execution IDs (event IDs, not model text), and pause reasons under
 `[Beads]`. Start the service with `--print-logs` when troubleshooting.
 
