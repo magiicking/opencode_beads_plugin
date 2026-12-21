@@ -1,0 +1,184 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import plugin, { createAutopilot, inspectEpic, makeBd } from "./beads-autopilot.js";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const epic = id => ({id,issue_type:"epic",status:"open",title:id});
+const task = (id, status="open", extra={}) => ({id,issue_type:"task",status,title:id,priority:2,...extra});
+const E = "proj-epic", A = "proj-a", B = "proj-b", S = "ses-main", N = "proj-nested";
+function fixture({maxAttempts=3,maxTurns=100,stored=null,items=[task(A),task(B)],ready=null,nested={}}={}) {
+  const map = new Map([[E,epic(E)],...[...items,...Object.values(nested).flat()].map(x=>[x.id,x])]);
+  const children = new Map([[E,items.map(x=>x.id)],...Object.entries(nested).map(([id,list])=>[id,list.map(x=>x.id)])]);
+  const sent=[], claims=[], errors=[];
+  let saved=stored;
+  const bd = {
+    async get(id) {const i=map.get(id);if (!i) throw Error("not found");return {...i};},
+    async children(id) {return (children.get(id)||[]).map(id=>({...map.get(id)}));},
+    async ready() {return (ready || [...map.keys()]).map(id=>map.get(id)||task(id)).filter(i=>i.status==="open"&&!i.assignee).map(i=>({...i}));},
+    async claim(id) {const i=map.get(id);if (i.status!=="open"||i.assignee) throw Error("claim refused");claims.push(id);i.status="in_progress";i.assignee="agent";},
+  };
+  const storage = {async get(){return saved},async set(_,v){saved=structuredClone(v)}};
+  const session = {
+    async get({sessionID}) {return {id:sessionID,location:{directory:process.cwd()},...(sessionID==="child"?{parentID:S}:{})};},
+    async wait(){},
+    async synthetic(msg){sent.push(msg);},
+  };
+  const p = createAutopilot({bd,storage,session,directory:process.cwd(),maxAttempts,maxTurns,log:{error:e=>errors.push(e)}});
+  let seq=0;
+  const done = (id=S,eventID="evt-"+(++seq)) => p.onEvent({type:"session.execution.succeeded",id:eventID,data:{sessionID:id}});
+  return {p,bd,storage,session,sent,claims,map,done,errors,saved:()=>saved,run:()=>sent.filter(x=>x.resume!==false)};
+}
+async function until(fn){for(let i=0;i<100;i++){if(fn())return;await sleep(5);}assert.fail("timed out")}
+async function start(f,current=null){await f.p.init();await f.p.start(S,E,current);await until(()=>f.run().length||f.p.snapshot().phase!=="running");}
+
+test("scope: only ready descendants, deterministic priority, excludes other epic/root and assigned",async()=>{
+  const f=fixture({items:[task(A,"open",{priority:4}),epic(N),task("assigned","open",{assignee:"other"})],
+    nested:{[N]:[task(B,"open",{priority:1})]},ready:[E,N,A,B,"outside","assigned"]});
+  const v=await inspectEpic(f.bd,E);
+  assert.deepEqual(v.ready.map(i=>i.id),[B,A]);
+  f.p.dispose();
+});
+test("start, close, next, finish in same session; duplicate & other session events ignored",async()=>{
+  const f=fixture();try{
+    await start(f);
+    assert.deepEqual(f.claims,[A]);assert.equal(f.run()[0].sessionID,S);
+    assert.match(f.run()[0].text,/proj-a/);assert.doesNotMatch(f.run()[0].text,/proj-b/);
+    f.map.get(A).status="closed"; f.done("another","other");await sleep(15);assert.equal(f.run().length,1);
+    f.done(S,"same");f.done(S,"same");await until(()=>f.run().length===2);
+    assert.deepEqual(f.claims,[A,B]);f.map.get(B).status="closed";
+    f.done();await until(()=>f.p.snapshot().phase==="completed");assert.equal(f.run().length,2);
+  }finally{f.p.dispose()}
+});
+test("same task receives bounded retries and is not reclaimed",async()=>{
+  const f=fixture({maxAttempts:2});try{
+    await start(f);f.done();await until(()=>f.run().length===2);f.done();
+    await until(()=>f.p.snapshot().phase==="paused");assert.deepEqual(f.claims,[A]);assert.equal(f.run().length,2);
+  }finally{f.p.dispose()}
+});
+test("blocked task, no ready task, and empty epic do not report completion",async()=>{
+  for(const f of [fixture({items:[task(A,"blocked")]}),fixture({items:[]})]){
+    try{await start(f);assert.equal(f.p.snapshot().phase,"paused");assert.equal(f.run().length,0)}finally{f.p.dispose()}
+  }
+});
+test("explicit in-progress task is not stolen or re-claimed; reassignment pauses",async()=>{
+  const f=fixture({items:[task(A,"in_progress",{assignee:"someone"}),task(B)]});try{
+    await start(f,A);assert.equal(f.claims.length,0);f.map.get(A).assignee="different";
+    f.done();await until(()=>f.p.snapshot().phase==="paused");assert.equal(f.run().length,1);
+  }finally{f.p.dispose()}
+});
+test("CLI error fails closed, not completed",async()=>{
+  const f=fixture();try{
+    await start(f);f.bd.ready=async()=>{throw Error("database down")};f.done();
+    await until(()=>f.p.snapshot().phase==="paused");
+    assert.match(f.p.snapshot().reason,/database down/);assert.equal(f.run().length,1);
+  }finally{f.p.dispose()}
+});
+test("manual prompt, stop, and interruption terminate continuation",async()=>{
+  for(const mode of ["manual","stop","interrupt"]){
+    const f=fixture();try{
+      await start(f);
+      if(mode==="manual") await f.p.manualPrompt(S);
+      if(mode==="stop") await f.p.commandPause(S,true);
+      if(mode==="interrupt") f.p.onEvent({type:"session.execution.interrupted",data:{sessionID:S}});
+      f.done();await sleep(20);
+      assert.equal(f.run().length,1);assert.equal(f.p.snapshot().phase,mode==="stop"?"stopped":"paused");
+    }finally{f.p.dispose()}
+  }
+});
+test("paused during slow query never sends a follow-up",async()=>{
+  const f=fixture();try{
+    await start(f);
+    let release,entered=false; const old=f.bd.ready;
+    f.bd.ready=async(...args)=>{entered=true;await new Promise(r=>release=r);return old(...args)};
+    f.done();await until(()=>entered);await f.p.commandPause(S);release();await sleep(20);
+    assert.equal(f.run().length,1);
+  }finally{f.p.dispose()}
+});
+test("restored run is paused until explicit resume; resume preserves task",async()=>{
+  const f=fixture({items:[task(A,"in_progress",{assignee:"agent"}),task(B)],stored:{
+    sessionID:S,epicID:E,current:A,currentAssignee:"agent",phase:"running",turns:1,attempts:1
+  }});try{
+    await f.p.init();f.done();await sleep(20);assert.equal(f.run().length,0);assert.equal(f.saved().phase,"paused");
+    await f.p.resume(S);await until(()=>f.run().length===1);assert.equal(f.claims.length,0);assert.match(f.run()[0].text,/proj-a/);
+  }finally{f.p.dispose()}
+});
+test("reject non-root sessions, cross-epic current tasks, and concurrent runs",async()=>{
+  const f=fixture();try{
+    await f.p.init();await assert.rejects(f.p.start("child",E),/root session/);
+    await assert.rejects(f.p.start(S,E,"outside"),/in-progress child/);
+    await f.p.start(S,E);await assert.rejects(f.p.start("other",E),/already running/);
+  }finally{f.p.dispose()}
+});
+test("turn budget stops independent of task changes",async()=>{
+  const f=fixture({maxTurns:1});try{
+    await start(f);f.map.get(A).status="closed";f.done();
+    await until(()=>f.p.snapshot().phase==="paused");assert.match(f.p.snapshot().reason,/Turn limit/);assert.equal(f.run().length,1);
+  }finally{f.p.dispose()}
+});
+test("while active mutations restricted to current issue and owner",async()=>{
+  const f=fixture();try{
+    await start(f);assert.equal(f.p.assertMutable(A,S),A);
+    assert.throws(()=>f.p.assertMutable(B,S),/current task/);
+    assert.throws(()=>f.p.assertMutable(A,"other"),/current task/);
+    assert.throws(()=>f.p.assertPlanning(S,null),/only new tasks/);
+  }finally{f.p.dispose()}
+});
+test("completion arriving during dispatch is not lost",async()=>{
+  const f=fixture();try{
+    const original=f.session.synthetic;
+    f.session.synthetic=async msg=>{await original(msg);if(msg.resume!==false&&f.run().length===1){
+      f.map.get(A).status="closed";f.done();await sleep(20);
+    }};
+    await start(f);await until(()=>f.run().length===2);assert.deepEqual(f.claims,[A,B]);
+  }finally{f.p.dispose()}
+});
+test("argv runner rejects flag-shaped IDs and never evaluates a shell",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"beads-test-"));
+  try{
+    const runner=makeBd(dir,process.execPath);
+    await assert.rejects(runner.get("--help"),/Invalid Beads ID/);
+    const payload="a; echo injected";
+    const result=await runner.raw(["-e","console.log(JSON.stringify(process.argv[1]))",payload]);
+    assert.equal(JSON.parse(result),payload);
+    await assert.rejects(runner.json(["-e","console.log('not json')","--"]),/Invalid JSON/);
+  }finally{await rm(dir,{recursive:true,force:true})}
+});
+
+test("V2 plugin registers commands/tools and status without model generation", async()=>{
+  const directory=await mkdtemp(join(tmpdir(),"beads-plugin-"));
+  const commands=new Map(), tools=new Map(), hooks=new Map(), messages=[];
+  let subscriptionClosed=false;
+  const ctx={
+    location:{directory}, options:{}, storage:{async get(){},async set(){}},
+    command:{async transform(fn){fn({add:c=>commands.set(c.name,c)})}},
+    tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})}},
+    session:{
+      async hook(name,fn){hooks.set(name,fn)},
+      async synthetic(msg){messages.push(msg)},
+    },
+    event:{async *subscribe({signal}){
+      await new Promise(resolve=>signal.addEventListener("abort",resolve,{once:true}));
+      subscriptionClosed=true;
+    }},
+  };
+  try {
+    assert.equal(await plugin.setup(ctx),undefined);
+    assert.equal(commands.size,0);
+    await mkdir(join(directory,".beads"));
+    const dispose=await plugin.setup(ctx);
+    try {
+      assert.deepEqual([...commands.keys()],["beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
+      assert.equal(tools.size,11);
+      assert.equal(tools.get("beads_get").options.codemode,false);
+      assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
+      assert.equal(hooks.has("prompt"),true);
+      await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
+      assert.equal(messages.length,1);assert.equal(messages[0].resume,false);
+      assert.match(messages[0].text,/inactive/);
+    } finally {dispose()}
+    await until(()=>subscriptionClosed);
+  } finally {await rm(directory,{recursive:true,force:true})}
+});
