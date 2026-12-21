@@ -111,10 +111,10 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
       return issues[0];
     },
     async children(id, signal) {
-      return rows(await json(["list", "--parent", idOf(id), "--status", "all", "--limit", "0"], signal));
+      return rows((await json(["list", "--parent", idOf(id), "--status", "all", "--limit", "0"], signal)) ?? []);
     },
     async ready(id, signal) {
-      return rows(await json(["ready", "--parent", idOf(id), "--limit", "0", "--unassigned"], signal));
+      return rows((await json(["ready", "--parent", idOf(id), "--limit", "0", "--unassigned"], signal)) ?? []);
     },
     async claim(id, signal) { await json(["update", idOf(id), "--claim"], signal); },
     async close(id, reason, signal) { await json(["close", idOf(id), "--reason=" + textOf(reason, "reason")], signal); },
@@ -168,15 +168,22 @@ export async function inspectEpic(bd, epicID, signal) {
   return { epic, items, runnable, pending, ready };
 }
 
-export function createAutopilot({ bd, storage, session, directory, maxTurns = 100, maxAttempts = 3, log = console }) {
+export function createAutopilot({ bd, storage, session, directory, maxTurns = 100, maxAttempts = 3, waitTimeoutMs = 3_600_000, log = console, notify, verifyNoGoal = async () => {} }) {
   // A single active run per location. Restart is fail-safe: explicitly resume, never wake on load.
   const key = "run:" + directory;
   let state = null, revision = 0, busy = false, disposed = false, pendingDispatch = false, timer = null;
   let saveChain = Promise.resolve();
-  let activeAbort = null, awaitingTurn = false;
+  let activeAbort = null, awaitingTurn = false, inboxID = null, delivered = false, admissionEvents = null;
   let lastEventSeq = -1;
   const eventIDs = new Set();
-  const snapshot = () => state ? { ...state } : { phase: "inactive" };
+  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs });
+  const active = () => ["starting", "running"].includes(state?.phase);
+  const trace = (event, extra = {}) => log.info?.("[Beads] " + JSON.stringify({
+    event, phase:state?.phase ?? "inactive", stage:state?.stage ?? null,
+    sessionID:state?.sessionID ?? null, epicID:state?.epicID ?? null,
+    current:state?.current ?? null, ...extra,
+  }));
+  function stage(value) { if (state) state.stage = value; trace(value); }
   function save() {
     const value = snapshot();
     const write = saveChain.catch(() => {}).then(() => storage.set(key, value));
@@ -184,13 +191,19 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     return write;
   }
   async function report(sessionID, text) {
-    try { await session.synthetic({ sessionID, text: "[Beads] " + text, resume: false }); }
+    log.info?.("[Beads] " + text);
+    if (notify) {
+      try { await notify(sessionID, text); return; }
+      catch (error) { log.error("[Beads] notification failed: " + error.message); }
+    }
+    // Older hosts/manual single-file installs retain the non-resuming fallback.
+    try { await session.synthetic({ sessionID, text: "[Beads] " + text, description: "Beads: " + text, resume: false }); }
     catch (error) { log.error("[Beads] " + error.message); }
   }
   function invalidate() {
     revision++;
     pendingDispatch = false;
-    awaitingTurn = false;
+    awaitingTurn = false; inboxID = null; delivered = false; admissionEvents = null;
     if (timer !== null) clearTimeout(timer);
     timer = null;
     activeAbort?.abort();
@@ -200,6 +213,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     invalidate();
     state.phase = phase;
     state.reason = reason;
+    stage(phase);
     const owner = state.sessionID;
     await save();
     if (notify) await report(owner, reason);
@@ -209,7 +223,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (stored?.sessionID && stored?.epicID && stored.phase !== "stopped") {
       idOf(stored.epicID);
       if (stored.current) idOf(stored.current);
-      state = { ...stored, phase: "paused", reason: "OpenCode restarted; run /beads-resume explicitly." };
+      state = { ...stored, phase: "paused", stage: "paused", reason: "OpenCode restarted; run /beads-resume explicitly." };
       await save();
     }
   }
@@ -218,20 +232,9 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (info.parentID || !samePath(info.location?.directory, directory))
       throw new Error("Autopilot requires a root session in this project directory");
   }
-  async function dispatch() {
-    if (!state || state.phase !== "running" || disposed) return;
-    if (busy) { pendingDispatch = true; return; }
-    pendingDispatch = false;
-    busy = true;
-    const token = revision, owner = state.sessionID;
-    const controller = new AbortController();
-    activeAbort = controller;
-    const alive = () => !disposed && revision === token && state?.phase === "running";
-    try {
-      // Decoupled from the event consumer to avoid re-entrant OpenCode API deadlocks.
-      await session.wait({ sessionID: owner }, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]) });
-      if (!alive()) return;
-      const view = await inspectEpic(bd, state.epicID, controller.signal);
+  async function selectTask(controller, alive, existingView) {
+      stage("selecting");
+      const view = existingView ?? await inspectEpic(bd, state.epicID, controller.signal);
       if (!alive()) return;
       if (terminal(view.epic)) {
         await pause(view.pending.length ? "Epic is closed but still has unfinished children." : "Epic is closed.", view.pending.length ? "paused" : "completed");
@@ -279,20 +282,58 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         if (checked.status !== "in_progress" || !checked.assignee)
           throw new Error("Claim did not produce an assigned in-progress task");
         state.currentAssignee = checked.assignee;
+        trace("claimed", {task:next.id});
       }
+      await save();
+      if (!alive()) return;
+      return next;
+  }
+  async function dispatch() {
+    if (!state || state.phase !== "running" || disposed) return;
+    if (busy) { pendingDispatch = true; return; }
+    pendingDispatch = false;
+    busy = true;
+    const token = revision, owner = state.sessionID;
+    const controller = new AbortController();
+    activeAbort = controller;
+    const alive = () => !disposed && revision === token && state?.phase === "running";
+    try {
+      // Decoupled from the event consumer to avoid re-entrant OpenCode API deadlocks.
+      stage("waiting_for_idle");
+      await verifyNoGoal(owner);
+      if (!alive()) return;
+      const timeout = AbortSignal.timeout(waitTimeoutMs);
+      try {
+        await session.wait({ sessionID: owner }, { signal: AbortSignal.any([controller.signal, timeout]) });
+      } catch (error) {
+        if (timeout.aborted && alive()) throw new Error("Session wait timed out after " + waitTimeoutMs + " ms; use /beads-resume when idle.");
+        throw error;
+      }
+      if (!alive()) return;
+      await verifyNoGoal(owner);
+      if (!alive()) return;
+      const next = await selectTask(controller, alive);
+      if (!next || !alive()) return;
       state.turns++; state.attempts++;
       await save();
       if (!alive()) return;
       // Only a short task-ID prompt. No system-prompt rewrite, no new session, no verifier LLM.
-      awaitingTurn = true;
-      await session.synthetic({
+      stage("dispatching");
+      awaitingTurn = true; inboxID = null; delivered = false; admissionEvents = [];
+      const admitted = await session.synthetic({
         sessionID: owner,
         text: "Beads autopilot: execute task " + next.id +
           ". Read it with beads_get. Implement and verify its acceptance criteria. " +
           "Use beads_close only after verification, beads_note for progress, or beads_block if blocked. " +
           "Work only on this task; return when done or blocked.",
-        delivery: "queue",
+        delivery: "queue", resume: true,
       }, { signal: controller.signal });
+      if (!alive()) return;
+      if (typeof admitted?.id !== "string") throw new Error("OpenCode did not return a synthetic inbox ID");
+      inboxID = admitted.id;
+      const buffered = admissionEvents; admissionEvents = null;
+      stage("awaiting_delivery");
+      for (const event of buffered) onEvent(event);
     } catch (error) {
       if (alive()) await pause("Autopilot error: " + String(error.message ?? error).slice(0, 400));
     } finally {
@@ -312,9 +353,10 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     }, 0);
   }
   async function start(sessionID, epicID, current = null) {
-    if (disposed || busy || state?.phase === "running") throw new Error("Autopilot already running; pause first.");
+    if (disposed || busy || active()) throw new Error("Autopilot already running; pause first.");
     await verifySession(sessionID);
-    if (disposed || busy || state?.phase === "running") throw new Error("Autopilot already running; pause first.");
+    await verifyNoGoal(sessionID);
+    if (disposed || busy || active()) throw new Error("Autopilot already running; pause first.");
     const view = await inspectEpic(bd, idOf(epicID));
     if (terminal(view.epic)) throw new Error("Epic is closed");
     if (current) {
@@ -322,12 +364,35 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       if (!issue || !view.runnable.has(current) || issue.status !== "in_progress")
         throw new Error("Explicit current task must be an in-progress child of this epic");
     }
-    if (disposed || busy || state?.phase === "running") throw new Error("Autopilot already running; pause first.");
+    if (disposed || busy || active()) throw new Error("Autopilot already running; pause first.");
     invalidate(); lastEventSeq = -1; eventIDs.clear();
     state = { sessionID, epicID, current, currentAssignee: current ? (view.items.get(current).assignee || null) : null,
-      phase: "running", turns: 0, attempts: 0, reason: null };
-    await save();
-    schedule();
+      phase: "starting", stage: "selecting", turns: 0, attempts: 0, reason: null };
+    await prepareInitial(view);
+
+  }
+  // Claim and verify before returning from beads_start, including when invoked
+  // inside a model turn. Never wait for that same turn inside the tool.
+  async function prepareInitial(view) {
+    const token = revision, controller = new AbortController();
+    busy = true; activeAbort = controller;
+    const alive = () => !disposed && revision === token && active();
+    try {
+      await save();
+      if (!alive()) return;
+      const next = await selectTask(controller, alive, view);
+      if (!next || !alive()) return;
+      state.phase = "running"; stage("waiting_for_idle");
+      await save();
+      if (alive()) schedule();
+    } catch (error) {
+      if (alive()) await pause("Autopilot start error: " + String(error.message ?? error).slice(0, 400));
+      throw error;
+    } finally {
+      if (activeAbort === controller) activeAbort = null;
+      busy = false;
+      if (pendingDispatch) schedule();
+    }
   }
   async function resume(sessionID) {
     if (!state || state.sessionID !== sessionID || state.phase !== "paused")
@@ -335,31 +400,40 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (busy) throw new Error("Previous continuation is still unwinding; retry shortly");
     const previousState = state, previousRevision = revision;
     await verifySession(sessionID);
+    await verifyNoGoal(sessionID);
     if (disposed || busy || state !== previousState || revision !== previousRevision || state.phase !== "paused")
       throw new Error("Run changed; retry explicitly");
     invalidate();
-    state.phase = "running"; state.reason = null; state.turns = 0; state.attempts = 0;
+    state.phase = "starting"; state.reason = null; state.turns = 0; state.attempts = 0;
     // A task blocked by the model is not silently reopened. Explicitly unblock it
     // and restart with the epic if you want to move on.
-    await save();
-    schedule();
+    await prepareInitial();
   }
   function onEvent(event) {
-    if (!state || event.data?.sessionID !== state.sessionID || state.phase !== "running") return;
+    if (!state || event.data?.sessionID !== state.sessionID || !active()) return;
     if (["session.execution.interrupted", "session.execution.failed", "session.archived", "session.deleted", "session.moved"].includes(event.type)) {
       // Invalidate synchronously, report/save outside the event callback.
       const reason = "Autopilot paused: " + event.type;
       void pause(reason, "paused", !["session.deleted", "session.archived", "session.moved"].includes(event.type)).catch(error => log.error(error));
       return;
     }
-    if (event.type === "session.execution.succeeded" && awaitingTurn && event.id && !eventIDs.has(event.id)) {
+    if (event.type.startsWith("session.execution.")) trace(event.type, {id:event.id ?? null});
+    if (!awaitingTurn) return;
+    if (admissionEvents && ["session.inbox.delivered", "session.execution.succeeded"].includes(event.type)) {
+      if (admissionEvents.length < 2048) admissionEvents.push(event);
+      return;
+    }
+    if (event.type === "session.inbox.delivered" && event.data.inboxID === inboxID) {
+      delivered = true; stage("awaiting_execution"); return;
+    }
+    if (event.type === "session.execution.succeeded" && delivered && event.id && !eventIDs.has(event.id)) {
       const seq = event.durable?.seq;
       if (Number.isInteger(seq)) {
         if (seq <= lastEventSeq) return;
         lastEventSeq = seq;
       }
       eventIDs.add(event.id);
-      awaitingTurn = false;
+      awaitingTurn = false; inboxID = null; delivered = false;
       if (eventIDs.size > 2048) eventIDs.delete(eventIDs.values().next().value);
       schedule();
     }
@@ -371,23 +445,36 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       await pause(stop ? "Autopilot stopped." : "Autopilot paused.", stop ? "stopped" : "paused");
     },
     async manualPrompt(sessionID) {
-      if (state?.phase === "running" && state.sessionID === sessionID)
+      if (active() && state.sessionID === sessionID)
         await pause("Manual prompt received; autopilot paused.", "paused", false);
     },
     assertMutable(id, sessionID) {
       idOf(id);
-      if (state?.phase === "running" && (sessionID !== state.sessionID || id !== state.current))
+      if (active() && (state.phase !== "running" || sessionID !== state.sessionID || id !== state.current || state.currentAssignee === undefined))
         throw new Error("Autopilot can modify only its current task from its owning session");
       return id;
     },
+    async claim(id, sessionID, signal) {
+      idOf(id);
+      this.assertMutable(id, sessionID);
+      if (active()) {
+        const issue = await bd.get(id, signal);
+        this.assertMutable(id, sessionID);
+        if (issue.status !== "in_progress" || (issue.assignee || null) !== state.currentAssignee)
+          throw new Error("Current task assignment changed; pause and review the run.");
+        return {id,status:"in_progress",alreadyClaimed:true};
+      }
+      await bd.claim(id,signal);
+      return {id,status:"in_progress"};
+    },
     assertPlanning(sessionID, parent) {
-      if (state?.phase === "running" &&
+      if (active() &&
           (sessionID !== state.sessionID || parent !== state.epicID))
         throw new Error("During autopilot only new tasks directly under the active epic may be created");
     },
     report,
     async eventFailure(error) {
-      if (state?.phase === "running") await pause("Event stream ended: " + String(error.message ?? error).slice(0,200), "paused", false);
+      if (active()) await pause("Event stream ended: " + String(error.message ?? error).slice(0,200), "paused", false);
       disposed = true; invalidate();
     },
     dispose() { disposed = true; invalidate(); },
@@ -405,6 +492,18 @@ function definition(name, description, properties, required, execute) {
   };
 }
 
+// Exact names from the third-party Goal plugin; no generic "goal" wildcard.
+export const goalToolIDs = ["get_goal", "get_goal_history", "list_all_goals", "create_goal",
+  "set_goal", "update_goal_objective", "update_goal_status", "update_goal", "stop_goal",
+  "replace_goal", "update_goal_plan", "clear_goal"];
+export function filterGoalTools(event, run, mode, ids, initialized) {
+  const ownsRun = ["starting","running"].includes(run.phase) && event.sessionID === run.sessionID;
+  if (mode === "off" || (mode === "active" ? !ownsRun : !initialized)) return;
+  for (const id of ids) delete event.tools[id];
+  event.system.push({type:"text",text:"Beads is the sole task tracker. Do not maintain a parallel Goal plan or use Goal tools." +
+    (ownsRun && run.current ? " Current Beads task: " + run.current + ". Read it with beads_get; it is already claimed. Work only on it and record the result using Beads." : "")});
+}
+
 // Public OpenCode V2 plugin API; no npm dependency is required for this JS entrypoint.
 export default {
   id: "beads.autopilot",
@@ -412,9 +511,38 @@ export default {
     const directory = ctx.location.directory;
     const bd = makeBd(directory, ctx.options?.bdPath ?? "bd",
       positive(ctx.options?.timeoutMs, 30_000, 300_000), true);
+    const goalMode = ctx.options?.goalTools ?? "active";
+    if (!["active","project","off"].includes(goalMode)) throw new Error("Invalid goalTools: use active, project or off");
+    const extraGoalTools = ctx.options?.extraGoalTools ?? [];
+    if (!Array.isArray(extraGoalTools) || extraGoalTools.some(id => typeof id !== "string" || !id || id.startsWith("beads_")))
+      throw new Error("extraGoalTools must be an array of non-Beads tool IDs");
+    const goalIDs = [...new Set([...goalToolIDs, ...extraGoalTools])];
+    let notify, verifyNoGoal, status;
+    if (ctx.rpc?.register) {
+      try {
+        const { BeadsRPC, NativeGoalRPC } = await import("./beads-rpc.js");
+        const registration = await ctx.rpc.register(BeadsRPC, {status:async () => ({text:JSON.stringify(status())})});
+        notify = (sessionID, text) => registration.events.emit("notice", {sessionID,text});
+        if (typeof ctx.rpc === "function" && goalMode !== "off") {
+          verifyNoGoal = async sessionID => {
+            let goal;
+            try { goal = await ctx.rpc(NativeGoalRPC).get({sessionID}); }
+            catch (error) {
+              // No native goal RPC on hosts before 2.2.1 or when disabled.
+              console.warn("[Beads] Native Goal status unavailable:", error.message);
+              return;
+            }
+            if (goal?.status === "active")
+              throw new Error("Native OpenCode Goal is active. Run /goal pause or /goal clear before Beads autopilot.");
+          };
+        }
+      } catch (error) { console.warn("[Beads] RPC unavailable; using log/synthetic fallback:", error.message); }
+    }
     const pilot = createAutopilot({ bd, storage:ctx.storage, session:ctx.session, directory,
       maxTurns:positive(ctx.options?.maxTurns, 100, 10000),
-      maxAttempts:positive(ctx.options?.maxAttempts, 3, 100) });
+      maxAttempts:positive(ctx.options?.maxAttempts, 3, 100),
+      waitTimeoutMs:positive(ctx.options?.waitTimeoutMs, 3_600_000, 86_400_000), notify, verifyNoGoal });
+    status = () => ({...pilot.snapshot(), initialized:bd.initialized(), goalTools:goalMode});
     await pilot.init();
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
@@ -437,12 +565,13 @@ export default {
         if (rest.length || !epic) throw new Error("Usage: /beads-start EPIC [CURRENT]");
         if (!bd.initialized()) throw new Error("Beads is not initialized. Run /beads-init first.");
         await pilot.start(sessionID, epic, current || null);
+        if (pilot.snapshot().phase === "running") await pilot.report(sessionID, JSON.stringify(status()));
       });
       command("beads-pause", "Pause automatic continuation", sessionID => pilot.commandPause(sessionID));
-      command("beads-resume", "Resume a paused run", sessionID => pilot.resume(sessionID));
+      command("beads-resume", "Resume a paused run", async sessionID => {await pilot.resume(sessionID); await pilot.report(sessionID, JSON.stringify(status()));});
       command("beads-stop", "Stop automatic continuation", sessionID => pilot.commandPause(sessionID, true));
       command("beads-status", "Show autopilot state", sessionID => pilot.report(sessionID,
-        JSON.stringify({...pilot.snapshot(), initialized:bd.initialized()})));
+        JSON.stringify(status())));
     });
     await ctx.tool.transform(editor => {
       const tools = [
@@ -458,8 +587,9 @@ export default {
               action: "beads_start", resources: [epic], save: [epic],
             });
             await pilot.start(c.sessionID, epic, active);
-            return pilot.snapshot();
+            return status();
           }),
+        definition("beads_status", "Read the actual autopilot phase, current task, wait stage and pause reason. Does not change any tasks.", {}, [], () => status()),
         definition("beads_get", "Get one Beads issue and its acceptance criteria by ID.", {id:string}, ["id"],
           ({id}, c) => bd.get(idOf(id), c.signal)),
         definition("beads_ready", "List ready unassigned tasks in an epic (compact summary).", {epic_id:string}, ["epic_id"],
@@ -467,7 +597,7 @@ export default {
         definition("beads_progress", "Get compact status counts for an epic.", {epic_id:string}, ["epic_id"],
           async ({epic_id}, c) => {const v = await inspectEpic(bd,idOf(epic_id),c.signal); return {epic:brief(v.epic),total:v.items.size,pending:v.pending.length,ready:v.ready.length};}),
         definition("beads_claim", "Atomically claim a task by ID.", {id:string}, ["id"],
-          async ({id},c) => {await bd.claim(pilot.assertMutable(id,c.sessionID),c.signal);return {id,status:"in_progress"};}),
+          ({id},c) => pilot.claim(id,c.sessionID,c.signal)),
         definition("beads_close", "Close a verified task by ID, recording the result.", {id:string,reason:string}, ["id","reason"],
           async ({id,reason},c) => {await bd.close(pilot.assertMutable(id,c.sessionID),reason,c.signal);return {id,status:"closed"};}),
         definition("beads_block", "Block a task by ID and append the blocker to notes.", {id:string,reason:string}, ["id","reason"],
@@ -489,6 +619,8 @@ export default {
       ];
       for (const tool of tools) editor.add(tool);
     });
+    // Filter the actual request's tool snapshot, not the global registry.
+    await ctx.session.hook("context", event => filterGoalTools(event, pilot.snapshot(), goalMode, goalIDs, bd.initialized()));
     // Normal user messages pause the run. Synthetic continuation messages bypass this hook.
     await ctx.session.hook("prompt", event =>
       pilot.manualPrompt(event.sessionID).catch(error => console.error("[Beads] " + error.message)));
@@ -504,7 +636,7 @@ export default {
     const controller = new AbortController();
     void (async () => {
       try {
-        for await (const event of ctx.event.subscribe({signal:controller.signal})) {
+        for await (const event of ctx.event.subscribe({signal:controller.signal,types:["session.inbox.delivered","session.execution.started","session.execution.succeeded","session.execution.failed","session.execution.interrupted","session.archived","session.deleted","session.moved"]})) {
           pilot.onEvent(event);
         }
         if (!controller.signal.aborted) throw new Error("Subscription closed");

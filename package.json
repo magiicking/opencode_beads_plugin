@@ -1,14 +1,18 @@
 {
   "name": "@magiicking/opencode-beads-plugin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenCode V2 Beads integration with deterministic epic-scoped autopilot",
   "type": "module",
   "exports": {
-    ".": "./beads-autopilot.js"
+    ".": "./beads-autopilot.js",
+    "./tui": "./beads-tui.js",
+    "./rpc": "./beads-rpc.js"
   },
   "files": [
     "beads-autopilot.js",
-    "AUTOPILOT.md"
+    "AUTOPILOT.md",
+    "beads-tui.js",
+    "beads-rpc.js"
   ],
   "repository": {
     "type": "git",

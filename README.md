@@ -2,7 +2,9 @@
 
 > **OpenCode 2.x / Beads AutoPilot:** This fork adds a V2-native plugin with
 > deterministic continuation, epic-scoped task selection, granular tools and
-> start/pause/resume/stop commands, and on-demand project initialization.
+> start/pause/resume/stop commands, and on-demand project initialization. v0.3.0 adds real task assignment before
+> start returns, visible TUI command notifications, `beads_status`, and
+> request-scoped Goal tool filtering.
 > Install using OpenCode V2:
 >
 > ```bash

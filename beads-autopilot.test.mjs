@@ -1,15 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import plugin, { createAutopilot, inspectEpic, makeBd } from "./beads-autopilot.js";
-import { mkdtemp, mkdir, rm, writeFile, readFile, chmod } from "node:fs/promises";
+import plugin, { createAutopilot, inspectEpic, makeBd, filterGoalTools, goalToolIDs } from "./beads-autopilot.js";
+import { mkdtemp, mkdir, rm, writeFile, readFile, chmod, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const epic = id => ({id,issue_type:"epic",status:"open",title:id});
 const task = (id, status="open", extra={}) => ({id,issue_type:"task",status,title:id,priority:2,...extra});
 const E = "proj-epic", A = "proj-a", B = "proj-b", S = "ses-main", N = "proj-nested";
-function fixture({maxAttempts=3,maxTurns=100,stored=null,items=[task(A),task(B)],ready=null,nested={}}={}) {
+function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,stored=null,items=[task(A),task(B)],ready=null,nested={}}={}) {
   const map = new Map([[E,epic(E)],...[...items,...Object.values(nested).flat()].map(x=>[x.id,x])]);
   const children = new Map([[E,items.map(x=>x.id)],...Object.entries(nested).map(([id,list])=>[id,list.map(x=>x.id)])]);
   const sent=[], claims=[], errors=[];
@@ -24,9 +25,11 @@ function fixture({maxAttempts=3,maxTurns=100,stored=null,items=[task(A),task(B)]
   const session = {
     async get({sessionID}) {return {id:sessionID,location:{directory:process.cwd()},...(sessionID==="child"?{parentID:S}:{})};},
     async wait(){},
-    async synthetic(msg){sent.push(msg);},
+    async synthetic(msg){sent.push(msg);const id="msg-"+sent.length;
+      if(msg.resume!==false) p.onEvent({type:"session.inbox.delivered",id:"del-"+id,data:{sessionID:msg.sessionID,inboxID:id}});
+      return {id};},
   };
-  const p = createAutopilot({bd,storage,session,directory:process.cwd(),maxAttempts,maxTurns,log:{error:e=>errors.push(e)}});
+  const p = createAutopilot({bd,storage,session,directory:process.cwd(),maxAttempts,maxTurns,waitTimeoutMs,verifyNoGoal,log:{error:e=>errors.push(e)}});
   let seq=0;
   const done = (id=S,eventID="evt-"+(++seq)) => p.onEvent({type:"session.execution.succeeded",id:eventID,data:{sessionID:id}});
   return {p,bd,storage,session,sent,claims,map,done,errors,saved:()=>saved,run:()=>sent.filter(x=>x.resume!==false)};
@@ -129,9 +132,9 @@ test("while active mutations restricted to current issue and owner",async()=>{
 test("completion arriving during dispatch is not lost",async()=>{
   const f=fixture();try{
     const original=f.session.synthetic;
-    f.session.synthetic=async msg=>{await original(msg);if(msg.resume!==false&&f.run().length===1){
+    f.session.synthetic=async msg=>{const admitted=await original(msg);if(msg.resume!==false&&f.run().length===1){
       f.map.get(A).status="closed";f.done();await sleep(20);
-    }};
+    }return admitted;};
     await start(f);await until(()=>f.run().length===2);assert.deepEqual(f.claims,[A,B]);
   }finally{f.p.dispose()}
 });
@@ -169,12 +172,14 @@ test("V2 plugin registers commands/tools and status without model generation", a
     const dispose=await plugin.setup(ctx);
     try {
       assert.deepEqual([...commands.keys()],["beads-init","beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
-      assert.equal(tools.size,13);
+      assert.equal(tools.size,14);
       assert.equal(tools.get("beads_get").options.codemode,false);
       assert.equal(tools.get("beads_start").options.codemode,false);
       assert.deepEqual(tools.get("beads_start").input.required,["epic_id"]);
       assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
       assert.equal(hooks.has("prompt"),true);
+      assert.equal(hooks.has("context"),true);
+      assert.equal(JSON.parse((await tools.get("beads_status").execute({}, {sessionID:S})).content).phase,"inactive");
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
       assert.equal(messages.length,1);assert.equal(messages[0].resume,false);
       assert.match(messages[0].text,/inactive/);
@@ -211,7 +216,7 @@ else process.exit(8);
       await assert.rejects(tools.get("beads_start").execute({epic_id:"proj-epic"},{sessionID:S}),/not initialized/);
       await mkdir(join(directory,".beads"));
       const result=await tools.get("beads_start").execute({epic_id:"proj-epic"},{sessionID:S,agent:"build",messageID:"m1",id:"t1"});
-      assert.equal(JSON.parse(result.content).phase,"running");
+      assert.equal(JSON.parse(result.content).phase,"paused");
       assert.equal(permissions.length,1);
       assert.equal(permissions[0].action,"beads_start");assert.deepEqual(permissions[0].resources,["proj-epic"]);
       assert.equal(permissions[0].sessionID,S);assert.equal(permissions[0].agent,"build");
@@ -298,4 +303,112 @@ test("command and agent init are available before workspace exists and reuse liv
       assert.equal((await calls(directory)).filter(x=>x[0]==="init").length,1);
     }finally{dispose()}
   }finally{await rm(directory,{recursive:true,force:true})}
+});
+
+
+test("tool start claims synchronously while a model is busy, repeated claim is idempotent", async()=>{
+  const f=fixture();let release,entered=false;
+  f.session.wait=async()=>{entered=true;await new Promise(r=>release=r)};
+  try{
+    await f.p.init();
+    await f.p.start(S,E);
+    assert.equal(f.p.snapshot().current,A);
+    assert.equal(f.map.get(A).status,"in_progress");
+    assert.equal(f.p.snapshot().phase,"running");
+    assert.deepEqual(await f.p.claim(A,S),{id:A,status:"in_progress",alreadyClaimed:true});
+    await assert.rejects(f.p.claim(B,S),/current task/);
+    await until(()=>entered);assert.equal(f.run().length,0);
+    // Agent may complete the claimed task in the original execution.
+    f.map.get(A).status="closed"; f.done();release();
+    await until(()=>f.run().length===1);
+    assert.match(f.run()[0].text,/proj-b/);assert.deepEqual(f.claims,[A,B]);
+  }finally{release?.();f.p.dispose()}
+});
+
+test("session wait timeout pauses with diagnostic, without sending or losing claim",async()=>{
+  const f=fixture({waitTimeoutMs:20});
+  f.session.wait=async(_, {signal})=>new Promise((resolve,reject)=>{
+    signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+  });
+  try{await f.p.init();await f.p.start(S,E);await until(()=>f.p.snapshot().phase==="paused");
+    assert.match(f.p.snapshot().reason,/wait timed out after 20 ms/);
+    assert.equal(f.p.snapshot().current,A);assert.equal(f.run().length,0);
+  }finally{f.p.dispose()}
+});
+
+test("request-scoped Goal filter preserves other tools and sessions",()=>{
+  const make=(sessionID=S)=>({sessionID,system:[],tools:{update_goal_plan:{},get_goal:{},beads_get:{},goal_unrelated:{},custom_goal:{}}});
+  const run={phase:"running",sessionID:S,current:A};
+  const e=make();filterGoalTools(e,run,"active",[...goalToolIDs,"custom_goal"],true);
+  assert.deepEqual(Object.keys(e.tools),["beads_get","goal_unrelated"]);
+  assert.match(e.system[0].text,/already claimed/);
+  const other=make("other");filterGoalTools(other,run,"active",goalToolIDs,true);assert.equal(other.system.length,0);
+  const off=make();filterGoalTools(off,run,"off",goalToolIDs,true);assert.equal(off.system.length,0);
+  const proj=make("other");filterGoalTools(proj,run,"project",goalToolIDs,true);assert.equal(proj.tools.get_goal,undefined);
+});
+
+test("native notification bypasses synthetic and does not invoke model",async()=>{
+  const f=fixture(), notices=[];
+  const p=createAutopilot({bd:f.bd,storage:f.storage,session:f.session,directory:process.cwd(),
+    notify:async(sessionID,text)=>notices.push({sessionID,text}),log:{error:()=>{}}});
+  try {await p.report(S,"status");assert.deepEqual(notices,[{sessionID:S,text:"status"}]);assert.equal(f.sent.length,0)}
+  finally{p.dispose();f.p.dispose()}
+});
+
+test("unrelated execution success before own inbox delivery never schedules a second turn",async()=>{
+  const f=fixture();
+  f.session.synthetic=async msg=>{f.sent.push(msg);return {id:"own-"+f.sent.length}};
+  try{
+    await start(f);
+    f.done(S,"stale");await sleep(20);assert.equal(f.run().length,1);
+    f.p.onEvent({type:"session.inbox.delivered",id:"other-delivery",data:{sessionID:S,inboxID:"unrelated"}});
+    f.done();await sleep(20);assert.equal(f.run().length,1);
+    f.p.onEvent({type:"session.inbox.delivered",id:"own-delivery",data:{sessionID:S,inboxID:"own-1"}});
+    f.map.get(A).status="closed";f.done();await until(()=>f.run().length===2);
+    assert.deepEqual(f.claims,[A,B]);
+  }finally{f.p.dispose()}
+});
+
+test("native Goal guard refuses start before claiming anything",async()=>{
+  const f=fixture({verifyNoGoal:async()=>{throw Error("Native OpenCode Goal is active")}});
+  try{await assert.rejects(f.p.start(S,E),/Goal is active/);assert.equal(f.claims.length,0);assert.equal(f.p.snapshot().phase,"inactive")}
+  finally{f.p.dispose()}
+});
+
+test("packaged server RPC and TUI listener deliver visible status without generation",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"beads-rpc-test-"));
+  const sdk=join(dir,"node_modules","@opencode","plugin");
+  try{
+    await mkdir(sdk,{recursive:true});
+    await writeFile(join(dir,"package.json"),JSON.stringify({type:"module"}));
+    await writeFile(join(sdk,"package.json"),JSON.stringify({type:"module",exports:{"./rpc":"./rpc.js","./tui":"./tui.js"}}));
+    await writeFile(join(sdk,"rpc.js"),"export const Rpc={define:x=>x};");
+    await writeFile(join(sdk,"tui.js"),"export const Plugin={define:x=>x};");
+    for(const file of ["beads-autopilot.js","beads-rpc.js","beads-tui.js"])
+      await cp(new URL(file,import.meta.url),join(dir,file));
+    const server=(await import(pathToFileURL(join(dir,"beads-autopilot.js")))).default;
+    const tui=(await import(pathToFileURL(join(dir,"beads-tui.js")))).default;
+    const commands=new Map(),toasts=[],messages=[];
+    let listener,handlers;
+    const rpc=Object.assign(()=>({get:async()=>null}),{
+      async register(def,impl){assert.equal(def.id,"beads-autopilot");handlers=impl;return {events:{emit:async(name,data)=>{
+        assert.equal(name,"notice");listener?.({location:{directory:dir},data});
+      }}}}
+    });
+    const ctx={location:{directory:dir},options:{},rpc,storage:{async get(){},async set(){}},
+      command:{async transform(fn){fn({add:c=>commands.set(c.name,c)})}},tool:{async transform(){}},
+      session:{async hook(){},async synthetic(msg){messages.push(msg)}},
+      event:{async *subscribe({signal}){await new Promise(r=>signal.addEventListener("abort",r,{once:true}))}}};
+    const dispose=await server.setup(ctx);
+    const stop=tui.setup({location:{directory:dir},client:{rpc:()=>({events:{on(_,fn){listener=fn;return ()=>listener=null}}})},
+      ui:{toast:{show:opts=>toasts.push(opts)}}});
+    try{
+      await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
+      assert.equal(toasts.length,1);assert.equal(toasts[0].sessionID,S);
+      assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
+      assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
+      listener({location:{directory:"elsewhere"},data:{sessionID:S,text:"other"}});
+      assert.equal(toasts.length,1);
+    }finally{stop();dispose()}
+  }finally{await rm(dir,{recursive:true,force:true})}
 });

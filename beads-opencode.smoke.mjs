@@ -33,12 +33,13 @@ const model = createServer(async (req, res) => {
       const task = tasks[closed.length];
       assert.ok(task);
       assert.ok(serializedLast.includes("execute task " + task.id + "."));
-      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 13);
+      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 14);
       delta = { tool_calls: [{ index: 0, id: "call_" + task.id, type: "function",
         function: { name: "beads_close", arguments: JSON.stringify({ id: task.id, reason: "Smoke test" }) } }] };
       finish = "tool_calls";
     } else if (last.role === "tool") {
       if (serializedLast.includes("\\\"phase\\\":\\\"running\\\"")) {
+        assert.equal((await bd.get(tasks[0].id)).status, "in_progress");
         delta = { content: "Autopilot started." };
       } else {
         const task = tasks[closed.length];
@@ -61,7 +62,7 @@ const model = createServer(async (req, res) => {
 
 try {
   await mkdir(plugin, { recursive: true });
-  for (const file of ["package.json", "beads-autopilot.js"])
+  for (const file of ["package.json", "beads-autopilot.js", "beads-rpc.js", "beads-tui.js"])
     await cp(new URL(file, import.meta.url), join(plugin, file));
   execFileSync("git", ["init", "--quiet"], { cwd: directory });
   model.listen(0, "127.0.0.1");
@@ -114,26 +115,29 @@ try {
   const { data: session } = await api("/api/session", { location, title: "Beads smoke" });
   const path = "/api/session/" + session.id;
   const command = (name, text = "") => api(path + "/command", { name, text });
-  const context = async () => JSON.stringify([await api(path + "/message"), await api(path + "/inbox")]);
+  const status = async () => {
+    const response = await api("/api/rpc/beads-autopilot/status?location[directory]=" + encodeURIComponent(directory), {input:{}});
+    return JSON.parse(response.output.text);
+  };
   await command("beads-status");
   const enabled = await api("/api/plugin?location[directory]=" + encodeURIComponent(directory));
   assert.ok(enabled.data.some(item => item.id === "beads.autopilot"), JSON.stringify(enabled));
-  assert.match(await context(), /initialized\\":false/);
+  assert.equal((await status()).initialized, false);
   await command("beads-init");
-  assert.match(await context(), /initialized\\":true/);
+  assert.equal((await status()).initialized, true);
   await command("beads-init");
-  assert.match(await context(), /alreadyInitialized\\":true/);
+  assert.equal((await status()).initialized, true);
 
   const epic = await bd.create("Smoke epic", "Verify two consecutive tasks", "epic");
   epicID = epic.id;
   tasks.push(await bd.create("First", "Smoke test", "task", epic.id));
   tasks.push(await bd.create("Second", "Smoke test", "task", epic.id));
   await api(path + "/prompt", { text: "Start autopilot for " + epic.id });
-  await until(async () => (await context()).includes("All work items are closed"), "autopilot completion");
+  await until(async () => (await status()).phase === "completed", "autopilot completion");
   assert.deepEqual(closed, tasks.map(task => task.id));
   assert.equal((await bd.get(epic.id)).status, "open");
   await command("beads-status");
-  assert.match(await context(), /phase\\":\\"completed/);
+  assert.equal((await status()).phase, "completed");
   console.log("OpenCode: plugin loaded, Beads initialized twice, model started autopilot via beads_start, two tasks closed in one session, epic left open.");
 } catch (error) {
   console.error(logs.replace(/server password \S+/g, "server password [redacted]")

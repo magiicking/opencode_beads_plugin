@@ -2,7 +2,8 @@
 
 The original `beads.js` remains unchanged for legacy OpenCode. The new
 `beads-autopilot.js` uses OpenCode's V2 server plugin API. It is a standalone
-file with no npm dependencies and does not require MCP.
+server entry with no additional runtime npm dependencies and does not require MCP.
+The V2 package also exports a TUI notice listener and a read-only RPC.
 
 ## Install
 
@@ -40,7 +41,7 @@ installed package. Remove or move any previously copied
 `beads-autopilot.js` files out of global/project plugin directories before
 using package installation, to avoid loading two copies.
 
-The package exports only the V2 server plugin. No runtime npm dependencies
+The package exports the V2 server plugin and its TUI companion; the legacy V1 file is excluded. No runtime npm dependencies
 or npm registry publication are needed. Direct file discovery in
 `.opencode/plugins/` remains supported, but manually copied files do not
 automatically track GitHub. Do not copy the legacy V1 `beads.js` alongside it.
@@ -78,10 +79,15 @@ also recognizes it without a restart.
    to call `beads_start(epic_id)` (for example, "enable autopilot for this
    epic").
 3. The plugin finds an unassigned ready task in the epic, claims it atomically,
-   then sends its ID as a short synthetic message to **the same session**.
+   verifies it is assigned and in progress **before returning from the start
+   command/tool**, then waits for the current execution to finish in the
+   background. It rechecks Beads and sends the current or next task ID as a
+   queued synthetic message to **the same session**. Calling beads_claim on
+   the already claimed current task is idempotent.
 4. The agent reads the task, works on it, verifies it, and calls `beads_close`
    or `beads_block`. On successful execution completion the plugin reads Beads
-   and continues, without invoking a second model or rewriting a goal.
+   and continues only after its own inbox item is delivered and that execution
+   succeeds, without invoking a second model or rewriting a goal.
 5. The plugin pauses if work is blocked or already assigned, or if a safety
    limit or error occurs. After all work items close, the user reviews and
    closes the epic manually.
@@ -116,6 +122,7 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_create_epic(title, description)`
 - `beads_add(epic_id, title, description)`
 - `beads_depend(id, blocker_id)` (planning only)
+- `beads_status()` (read-only, actual phase, stage, current task, pause reason and options)
 - `beads_get(id)`
 - `beads_ready(epic_id)` (at most 20 compact entries)
 - `beads_progress(epic_id)` (counts)
@@ -140,9 +147,9 @@ initiation, add a permission rule for action `beads_start`
 - All task state resides in Beads; the plugin stores only a session-bound run
   cursor and counters in OpenCode plugin storage.
 - The model receives one short task-ID continuation, not a regenerated goal or
-  task graph. It retains its existing session, model and agent. Normal system
-  prompts are not modified; the compaction hook only adds a compact cursor to
-  the compaction request. The legacy automatic `bd prime` injection is replaced
+  task graph. It retains its existing session, model and agent. The context hook adds only a short current-task reminder and removes
+  configured conflicting Goal tools from outgoing requests; the compaction
+  hook adds a compact cursor to the compaction request. The legacy automatic `bd prime` injection is replaced
   with the on-demand `beads_prime` tool in V2.
 - Selection checks both blocker-aware `bd ready` and the epic child tree,
   excludes unsafe/unsupported task types and tasks already assigned to another
@@ -150,7 +157,8 @@ initiation, add a permission rule for action `beads_start`
   traversed; tasks should be leaves (arbitrary task-as-parent nesting is not
   supported). Epic containers are not auto-claimed or closed.
 - The default limits are 100 automatic turns per run, 3 automatic turns per
-  task without closing it, and 30 seconds per Beads command. These are bounded
+  task without closing it, 30 seconds per Beads command, and one hour waiting
+  for the active OpenCode execution to become idle. These are bounded
   safeguards, not a detector of whether code actually changed. Explicit
   `/beads-resume` resets the counters. A blocked current task pauses the run;
   use Beads to resolve it or start again to work on another ready task.
@@ -161,7 +169,9 @@ initiation, add a permission rule for action `beads_start`
 - `bd` is launched directly with an argv array, explicit working directory,
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. The end-to-end smoke test passed on
-  Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1.
+  Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1 before v0.3.0.
+  The v0.3.0 changes have unit/subprocess coverage and were checked against
+  the v2.5.0 source; repeat the live smoke test for this release.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
   automatic pushes/sync. Close reason is supplied by the model, not verified by
@@ -169,9 +179,75 @@ initiation, add a permission rule for action `beads_start`
 
 Advanced V2 package plugin options, if loading via a configured plugin package
 instead of direct file discovery: `bdPath` (absolute executable path),
-`timeoutMs`, `maxTurns`, `maxAttempts`. For a directly discovered file defaults
+`timeoutMs`, `maxTurns`, `maxAttempts`, `waitTimeoutMs` (1–86,400,000 ms; default
+3,600,000), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
 apply; set options in the code only if needed. `BEADS_DISABLE_COMPACT=1` disables
 the compaction cursor hook.
+
+## Status and diagnostics (v0.3.0)
+
+`/beads-status` shows a TUI notification, without asking the model for a
+response. The package exports `./tui` and OpenCode normally loads it beside
+the server component. If using a remote server or missing notifications,
+add the same package to the TUI's `cli.json` plugins array:
+
+```json
+{"plugins":["github:magiicking/opencode_beads_plugin#main"]}
+```
+
+All commands also log their results on the OpenCode server. If RPC cannot be
+registered (e.g. old host or manually copied single file), output falls back
+to a non-resuming synthetic message and server log. Such messages are not
+guaranteed to be rendered immediately by OpenCode. Desktop has no dedicated
+GUI companion in this release. `beads_status` works independently of the TUI.
+The read-only `beads-autopilot/status` RPC is available to API clients.
+
+Stages: `selecting`, `waiting_for_idle`, `dispatching`,
+`awaiting_delivery`, `awaiting_execution`, and the terminal/pause phase.
+The initial selection uses phase `starting`; phase `running` is published
+only after successful claim verification. An empty or blocked epic pauses
+rather than returning a misleading running state. The server logs transitions,
+claims, execution IDs (event IDs, not model text), and pause reasons under
+`[Beads]`. Start the service with `--print-logs` when troubleshooting.
+
+For slow local models, configure independently from the bd subprocess timeout:
+
+```json
+{
+  "plugins":[
+    {
+      "package":"github:magiicking/opencode_beads_plugin#main",
+      "options":{"waitTimeoutMs":7200000,"timeoutMs":30000,"goalTools":"active"}
+    }
+  ]
+}
+```
+
+This waits up to two hours for the previous OpenCode execution to become idle;
+a timeout pauses the run, retaining the claimed task. It does NOT interrupt
+a model generation or impose a per-tool watchdog. Use status to distinguish
+waiting for idle from waiting for the delivered task execution.
+
+## Avoid mixing Goal and Beads
+
+OpenCode 2.2.1+ has an independent native `/goal` loop; in v2.5.0 the built-in
+plugin is `opencode.goal` (source: `packages/core/src/plugin/goal.ts`), not
+`update_goal_plan`. The latter belongs to the third-party
+`@prevalentware/opencode-goal-plugin`. Remove that package from both
+server/project `opencode.json(c)` and, if installed there, TUI `cli.json`.
+If a native Goal is active in the session, run `/goal pause` or `/goal clear`
+before starting Beads. When available, the native Goal read-only RPC is checked
+before start/resume and before/after idle wait; an active native goal is rejected
+or pauses Beads. On older/incompatible hosts the check logs a warning;
+no Goal state is changed automatically.
+
+By default `goalTools: "active"` hides the exact known third-party Goal tool
+IDs only in the owning active Beads session. `"project"` hides them in
+initialized project requests, including outside autopilot; `"off"` disables
+the filter and native-Goal check. Set `extraGoalTools` to an array of other
+exact tool IDs if needed. This is a per-request context hook, not a global
+permission change, and does not unload the other plugin or cancel its own
+continuation loop. An in-flight model request cannot be retroactively changed.
 
 ## Tests
 
