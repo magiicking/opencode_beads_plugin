@@ -15,7 +15,8 @@
     "url": "git+https://github.com/magiicking/opencode_beads_plugin.git"
   },
   "scripts": {
-    "test": "node --test beads-autopilot.test.mjs"
+    "test": "node --test beads-autopilot.test.mjs",
+    "test:opencode": "node beads-opencode.smoke.mjs"
   },
   "engines": {
     "node": ">=20"

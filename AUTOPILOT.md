@@ -150,9 +150,8 @@ active epic. Existing shell/other MCP tools are not sandboxed by this plugin.
   OpenCode server processes is not implemented.
 - `bd` is launched directly with an argv array, explicit working directory,
   timeout, and `windowsHide: true`, never through an interpolated shell.
-- Linux and Windows are intended targets. Test status: isolated Node tests
-  with mocked Beads/OpenCode, plus subprocess tests for CLI arguments, initialization, concurrency, and error handling. The exact
-  OpenCode 2.5.0 / installed Beads combination still needs a live smoke test.
+- Linux and Windows are intended targets. The end-to-end smoke test passed on
+  Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
   automatic pushes/sync. Close reason is supplied by the model, not verified by
@@ -169,7 +168,17 @@ the compaction cursor hook.
 ```bash
 npm test
 npm pack --dry-run
+npm run test:opencode
 ```
+
+The smoke test needs `git`, `opencode`, and `bd`. It launches a private
+OpenCode server in a temporary Git repository, uses real Beads and a local
+scripted model, and verifies that the autopilot closes two tasks in one session
+without closing their epic. It does not use a paid provider or alter your
+OpenCode settings. On Windows, if `opencode` is installed as an npm shim,
+set `OPENCODE_SMOKE_BIN` to the underlying `.exe`. Set `BEADS_SMOKE_BIN` to the
+absolute path to `bd.exe` if Node cannot launch it by name; OpenCode still
+tests the plugin's default `bd` lookup.
 
 API references: [OpenCode V2 server plugins](https://opencode.ai/docs/build/plugins/server/),
 [V1 migration](https://opencode.ai/docs/build/plugins/migrate-v1/),
