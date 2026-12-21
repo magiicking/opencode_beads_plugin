@@ -10,9 +10,10 @@
 > ```
 >
 > Then run `/beads-init` in your project (or ask the agent to call
-> `beads_init`). No restart is required after initialization. The GitHub
-> branch reference receives native package updates from main. See
-> [installation and usage](AUTOPILOT.md).
+> `beads_init`). No restart is required after initialization. Autopilot can be
+> started with `/beads-start EPIC_ID` or by asking the agent to call
+> `beads_start`. The GitHub branch reference receives native package updates
+> from main. See [installation and usage](AUTOPILOT.md).
 > The original V1 integration below is retained unchanged.
 
 Integrates [Beads (bd)](https://github.com/steveyegge/beads) issue tracking with

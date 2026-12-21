@@ -13,7 +13,7 @@ const directory = join(root, "project");
 const plugin = join(directory, "plugin");
 const bd = makeBd(directory, process.env.BEADS_SMOKE_BIN ?? "bd");
 const tasks = [], closed = [];
-let server, exited, logs = "", serverError, modelError;
+let server, exited, logs = "", serverError, modelError, epicID;
 
 const model = createServer(async (req, res) => {
   try {
@@ -23,19 +23,29 @@ const model = createServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const last = body.messages.at(-1);
     let delta = { content: "Smoke test turn finished." }, finish = "stop";
-    if (JSON.stringify(last).includes("Beads autopilot: execute task ")) {
+    const serializedLast = JSON.stringify(last);
+    if (last.role === "user" && serializedLast.includes("Start autopilot for ")) {
+      assert.ok(epicID);
+      delta = { tool_calls: [{ index: 0, id: "call_start", type: "function",
+        function: { name: "beads_start", arguments: JSON.stringify({ epic_id: epicID }) } }] };
+      finish = "tool_calls";
+    } else if (serializedLast.includes("Beads autopilot: execute task ")) {
       const task = tasks[closed.length];
       assert.ok(task);
-      assert.ok(JSON.stringify(last).includes("execute task " + task.id + "."));
-      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 12);
+      assert.ok(serializedLast.includes("execute task " + task.id + "."));
+      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 13);
       delta = { tool_calls: [{ index: 0, id: "call_" + task.id, type: "function",
         function: { name: "beads_close", arguments: JSON.stringify({ id: task.id, reason: "Smoke test" }) } }] };
       finish = "tool_calls";
     } else if (last.role === "tool") {
-      const task = tasks[closed.length];
-      assert.match(JSON.stringify(last.content), /closed/);
-      assert.equal((await bd.get(task.id)).status, "closed");
-      closed.push(task.id);
+      if (serializedLast.includes("\\\"phase\\\":\\\"running\\\"")) {
+        delta = { content: "Autopilot started." };
+      } else {
+        const task = tasks[closed.length];
+        assert.match(serializedLast, /closed/);
+        assert.equal((await bd.get(task.id)).status, "closed");
+        closed.push(task.id);
+      }
     }
     const event = (delta, finish_reason) => "data: " + JSON.stringify({
       id: "chatcmpl-smoke", object: "chat.completion.chunk", created: 1, model: "test",
@@ -115,15 +125,16 @@ try {
   assert.match(await context(), /alreadyInitialized\\":true/);
 
   const epic = await bd.create("Smoke epic", "Verify two consecutive tasks", "epic");
+  epicID = epic.id;
   tasks.push(await bd.create("First", "Smoke test", "task", epic.id));
   tasks.push(await bd.create("Second", "Smoke test", "task", epic.id));
-  await command("beads-start", epic.id);
+  await api(path + "/prompt", { text: "Start autopilot for " + epic.id });
   await until(async () => (await context()).includes("All work items are closed"), "autopilot completion");
   assert.deepEqual(closed, tasks.map(task => task.id));
   assert.equal((await bd.get(epic.id)).status, "open");
   await command("beads-status");
   assert.match(await context(), /phase\\":\\"completed/);
-  console.log("OpenCode: plugin loaded, Beads initialized twice, two tasks closed in one session, epic left open.");
+  console.log("OpenCode: plugin loaded, Beads initialized twice, model started autopilot via beads_start, two tasks closed in one session, epic left open.");
 } catch (error) {
   console.error(logs.replace(/server password \S+/g, "server password [redacted]")
     .split("\n").filter(line => !line.includes("watcher ")).slice(-30).join("\n"));

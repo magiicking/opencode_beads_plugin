@@ -448,6 +448,18 @@ export default {
       const tools = [
         definition("beads_init", "Explicitly initialize Beads in the current Git repository when the user requests task tracking. Does not overwrite an existing workspace or install Git hooks.", {}, [],
           (_, c) => initializeForSession(c.sessionID, c.signal)),
+        definition("beads_start", "Start automatic continuation (autopilot) for an epic in this session. Use only when the user explicitly asks to enable autopilot for that epic.", {epic_id:string,current:string}, ["epic_id"],
+          async ({epic_id,current}, c) => {
+            if (!bd.initialized()) throw new Error("Beads is not initialized. Run /beads-init or call beads_init first.");
+            const epic = idOf(epic_id), active = current === undefined ? null : idOf(current);
+            await ctx.permission?.assert({
+              sessionID: c.sessionID, agent: c.agent,
+              source: {type:"tool", messageID:c.messageID, id:c.id},
+              action: "beads_start", resources: [epic], save: [epic],
+            });
+            await pilot.start(c.sessionID, epic, active);
+            return pilot.snapshot();
+          }),
         definition("beads_get", "Get one Beads issue and its acceptance criteria by ID.", {id:string}, ["id"],
           ({id}, c) => bd.get(idOf(id), c.signal)),
         definition("beads_ready", "List ready unassigned tasks in an epic (compact summary).", {epic_id:string}, ["epic_id"],

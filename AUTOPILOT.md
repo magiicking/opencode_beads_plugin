@@ -74,7 +74,9 @@ also recognizes it without a restart.
    bd dep add TEST_TASK_ID PARSER_TASK_ID --type blocks
    ```
    Substitute actual IDs returned by `bd create`.
-2. Run `/beads-start EPIC_ID` in the OpenCode root session.
+2. Run `/beads-start EPIC_ID` in the OpenCode root session, or ask the agent
+   to call `beads_start(epic_id)` (for example, "enable autopilot for this
+   epic").
 3. The plugin finds an unassigned ready task in the epic, claims it atomically,
    then sends its ID as a short synthetic message to **the same session**.
 4. The agent reads the task, works on it, verifies it, and calls `beads_close`
@@ -109,6 +111,8 @@ unclaimed, or closed by the scheduler.
 The agent gets focused, schema-validated tools, not a generic rewrite API:
 
 - `beads_init()` (explicit, idempotent project initialization)
+- `beads_start(epic_id, current?)` (start autopilot on explicit user request;
+  checks permission action `beads_start` for the epic ID)
 - `beads_create_epic(title, description)`
 - `beads_add(epic_id, title, description)`
 - `beads_depend(id, blocker_id)` (planning only)
@@ -124,6 +128,12 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 While a run is active, status-changing native tools can modify only its current
 task in the owning session; newly created tasks must be direct children of the
 active epic. Existing shell/other MCP tools are not sandboxed by this plugin.
+
+The default OpenCode permission policy allows `beads_start`, so the agent can
+start a run when explicitly asked. To require confirmation or block model
+initiation, add a permission rule for action `beads_start`
+(`{ "action": "beads_start", "resource": "*", "effect": "ask" }`). The
+`/beads-start` command remains available to the user regardless of that rule.
 
 ## Design choices and limits
 

@@ -169,8 +169,10 @@ test("V2 plugin registers commands/tools and status without model generation", a
     const dispose=await plugin.setup(ctx);
     try {
       assert.deepEqual([...commands.keys()],["beads-init","beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
-      assert.equal(tools.size,12);
+      assert.equal(tools.size,13);
       assert.equal(tools.get("beads_get").options.codemode,false);
+      assert.equal(tools.get("beads_start").options.codemode,false);
+      assert.deepEqual(tools.get("beads_start").input.required,["epic_id"]);
       assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
       assert.equal(hooks.has("prompt"),true);
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
@@ -184,6 +186,38 @@ test("V2 plugin registers commands/tools and status without model generation", a
     } finally {dispose()}
     await until(()=>subscriptionClosed);
   } finally {await rm(directory,{recursive:true,force:true})}
+});
+
+test("agent tool beads_start passes permission and starts autopilot for the current session", {skip:process.platform==="win32"},async()=>{
+  const directory=await mkdtemp(join(tmpdir(),"beads-start-tool-"));
+  const tools=new Map(), messages=[], permissions=[];
+  const script=join(directory,"fake-bd");
+  try{
+    await writeFile(script, "#!"+process.execPath+"\n"+`
+const args=process.argv.slice(2);
+if(args[0]==="show") console.log(JSON.stringify([{id:args[1],issue_type:"epic",status:"open",title:"e"}]));
+else if(args[0]==="list"||args[0]==="ready") console.log("[]");
+else process.exit(8);
+`); await chmod(script,0o755);
+    const ctx={
+      location:{directory},options:{bdPath:script},storage:{async get(){},async set(){}},
+      permission:{async assert(request){permissions.push(request)}},
+      command:{async transform(){}},tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})}},
+      session:{async hook(){},async get({sessionID}){return {id:sessionID,location:{directory}}},async wait(){},async synthetic(msg){messages.push(msg)}},
+      event:{async *subscribe({signal}){await new Promise(r=>signal.addEventListener("abort",r,{once:true}))}}
+    };
+    const dispose=await plugin.setup(ctx);
+    try{
+      await assert.rejects(tools.get("beads_start").execute({epic_id:"proj-epic"},{sessionID:S}),/not initialized/);
+      await mkdir(join(directory,".beads"));
+      const result=await tools.get("beads_start").execute({epic_id:"proj-epic"},{sessionID:S,agent:"build",messageID:"m1",id:"t1"});
+      assert.equal(JSON.parse(result.content).phase,"running");
+      assert.equal(permissions.length,1);
+      assert.equal(permissions[0].action,"beads_start");assert.deepEqual(permissions[0].resources,["proj-epic"]);
+      assert.equal(permissions[0].sessionID,S);assert.equal(permissions[0].agent,"build");
+      await until(()=>messages.some(m=>m.resume===false&&/no work items/.test(m.text)));
+    }finally{dispose()}
+  }finally{await rm(directory,{recursive:true,force:true})}
 });
 
 // Real child process with a mock Beads CLI: no network or Dolt required.
