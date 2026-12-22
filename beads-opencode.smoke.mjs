@@ -14,6 +14,9 @@ const plugin = join(directory, "plugin");
 const bd = makeBd(directory, process.env.BEADS_SMOKE_BIN ?? "bd");
 const tasks = [], closed = [];
 let server, exited, logs = "", serverError, modelError, epicID;
+let firstTaskRequest=false, releaseFirstTask;
+const firstTaskGate=new Promise(resolve=>releaseFirstTask=resolve);
+let primaryBeadsPrefix, primaryToolSchema, steeringSeen=false;
 
 const model = createServer(async (req, res) => {
   try {
@@ -21,7 +24,22 @@ const model = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
+    // Compare the provider-facing plugin-specific system string and tool schemas
+    // across the start/steer/continuation transitions; title requests have no tools.
+    if(body.tools?.some(t=>t.function?.name==="beads_status")){
+      const prefix=JSON.stringify(body.messages.filter(m=>m.role==="system").map(m=>m.content)
+        .filter(c=>JSON.stringify(c).includes("Beads is the sole task tracker")));
+      assert.notEqual(prefix,"[]");
+      const schema=JSON.stringify(body.tools.filter(t=>t.function?.name?.startsWith("beads_")));
+      if(primaryBeadsPrefix===undefined){primaryBeadsPrefix=prefix;primaryToolSchema=schema;}
+      else {assert.equal(prefix,primaryBeadsPrefix);assert.equal(schema,primaryToolSchema);}
+    }
+    // Reminder is a persisted tail text part in a tool result, not a user message.
+    assert.ok(!body.messages.some(m=>m.role==="user"&&JSON.stringify(m).includes("[Beads automation reminder; not a new user request]")));
     const last = body.messages.at(-1);
+    // Beads changes may precede a steer delivered before the tool response.
+    if(epicID)while(closed.length<tasks.length&&(await bd.get(tasks[closed.length].id)).status==="closed")
+      closed.push(tasks[closed.length].id);
     let delta = { content: "Smoke test turn finished." }, finish = "stop";
     const serializedLast = JSON.stringify(last);
     if (last.role === "user" && serializedLast.includes("Start autopilot for ")) {
@@ -29,11 +47,14 @@ const model = createServer(async (req, res) => {
       delta = { tool_calls: [{ index: 0, id: "call_start", type: "function",
         function: { name: "beads_start", arguments: JSON.stringify({ epic_id: epicID }) } }] };
       finish = "tool_calls";
+    } else if (serializedLast.includes("Smoke user steering:")){
+      steeringSeen=true;delta={content:"Steering received. Continue the current epic."};
     } else if (serializedLast.includes("Beads autopilot: execute task ")) {
       const task = tasks[closed.length];
       assert.ok(task);
       assert.ok(serializedLast.includes("execute task " + task.id + "."));
       assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 23);
+      if(!firstTaskRequest){firstTaskRequest=true;await firstTaskGate;}
       delta = { tool_calls: [{ index: 0, id: "call_" + task.id, type: "function",
         function: { name: "beads_close", arguments: JSON.stringify({ id: task.id, reason: "Smoke test" }) } }] };
       finish = "tool_calls";
@@ -42,10 +63,9 @@ const model = createServer(async (req, res) => {
         assert.equal((await bd.get(tasks[0].id)).status, "in_progress");
         delta = { content: "Autopilot started." };
       } else {
-        const task = tasks[closed.length];
         assert.match(serializedLast, /closed/);
-        assert.equal((await bd.get(task.id)).status, "closed");
-        closed.push(task.id);
+        assert.ok(closed.length>0);
+        assert.equal((await bd.get(closed.at(-1))).status,"closed");
       }
     }
     const event = (delta, finish_reason) => "data: " + JSON.stringify({
@@ -125,7 +145,7 @@ try {
   };
   await command("beads-status");
   assert.equal((await dashboard()).phase,"inactive");
-  assert.equal((await dashboard()).pluginVersion,"0.6.0");
+  assert.equal((await dashboard()).pluginVersion,"0.7.0");
   const enabled = await api("/api/plugin?location[directory]=" + encodeURIComponent(directory));
   assert.ok(enabled.data.some(item => item.id === "beads.autopilot"), JSON.stringify(enabled));
   assert.equal((await status()).initialized, false);
@@ -161,7 +181,15 @@ try {
   assert.equal((await bd.get(probe.id)).status,"open");
   await bd.close(probe.id,"Protocol probe completed");
   await api(path + "/prompt", { text: "Start autopilot for " + epic.id });
+  await until(()=>firstTaskRequest,"first synthetic model request");
+  // Submit ordinary steering while the synthetic model request is held open.
+  // The actual session.prompt API must admit it without pausing Beads.
+  const steering=api(path+"/prompt",{text:"Smoke user steering: keep working on the current epic."});
+  void steering.catch(error=>{modelError=error;});
+  await until(async()=>{const s=await status();return s.manualPromptCount===1&&s.phase==="running"},"steering admission without pause");
+  releaseFirstTask();await steering;
   await until(async () => (await status()).phase === "completed", "autopilot completion");
+  assert.ok(steeringSeen);
   assert.deepEqual(closed, tasks.map(task => task.id));
   assert.equal((await bd.get(epic.id)).status, "open");
   await command("beads-status");
@@ -177,6 +205,7 @@ try {
     .split("\n").filter(line => !line.includes("watcher ")).slice(-30).join("\n"));
   throw error;
 } finally {
+  releaseFirstTask();
   server?.kill();
   await exited?.catch(() => {});
   model.closeAllConnections();

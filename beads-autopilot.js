@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -328,7 +328,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   }
   const progressOf=view=>summarizeProgress(view,ledger,clock(),active(),held,state?.current);
   function reminder(sessionID){
-    if(!active()||state?.sessionID!==sessionID||!state.current||held(state.current))return null;
+    if(!active()||state?.sessionID!==sessionID||!state.current||working?.id!==state.current||held(state.current))return null;
     checkpoint();
     const id=state.current,w=workFor(id), interval=reportIntervalMs;
     const anchor=Math.max(w.reportAtActualMs??0,reminded.get(id)??0);
@@ -461,8 +461,9 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   let saveChain = Promise.resolve();
   let activeAbort = null, awaitingTurn = false, inboxID = null, delivered = false, admissionEvents = null;
   let lastEventSeq = -1;
+  let lastManualPromptAt=null, manualPromptCount=0;
   const eventIDs = new Set();
-  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, reportIntervalMs, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
+  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, reportIntervalMs, lastManualPromptAt, manualPromptCount, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
   const active = () => ["starting", "running"].includes(state?.phase);
   const trace = (event, extra = {}) => log.info?.("[Beads] " + JSON.stringify({
     event, phase:state?.phase ?? "inactive", stage:state?.stage ?? null,
@@ -606,6 +607,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   }
   async function dispatch() {
     if (!state || state.phase !== "running" || disposed) return;
+    if (awaitingTurn) return; // A queued/delivered continuation still owns this execution.
     if (busy) { pendingDispatch = true; return; }
     pendingDispatch = false;
     busy = true;
@@ -642,7 +644,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       const admitted = await session.synthetic({
         sessionID: owner,
         text: "Beads autopilot: execute task " + next.id +
-          ". Read it with beads_get. Implement and verify its acceptance criteria. " +
+          ". First check beads_status and beads_get. If this task is no longer current, is closed, blocked or the run is paused/stopped, return without modifying it. Implement and verify its acceptance criteria. " +
           "Read beads_comments for user answers. Use beads_ask_user for questions or explicit permission; then return without working on another task. " +
           "Set an initial estimate with beads_estimate if absent; use beads_report for concrete milestones and revised estimates when needed. " +
           (lastView?.branches.has(next.id)?"All descendants are closed; verify the parent as a whole; estimate remaining review time with beads_estimate. ":"Split genuinely large tasks via beads_add_subtask and return after planning; do not execute the children in this turn. ") +
@@ -688,6 +690,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     }
     if (disposed || busy || armed()) throw new Error("Autopilot already running; pause first.");
     invalidate(); lastEventSeq = -1; eventIDs.clear();
+    lastManualPromptAt=null;manualPromptCount=0;
     state = { sessionID, epicID, current, currentAssignee: current ? (view.items.get(current).assignee || null) : null,
       phase: "starting", stage: "selecting", turns: 0, attempts: 0, reason: null };
     await prepareInitial(view);
@@ -887,9 +890,14 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       if (!state || state.sessionID !== sessionID) throw new Error("No run for this session");
       await pause(stop ? "Autopilot stopped." : "Autopilot paused.", stop ? "stopped" : "paused");
     },
-    async manualPrompt(sessionID) {
-      if (armed() && state.sessionID === sessionID)
-        await pause("Manual prompt received; autopilot paused.", "paused", false);
+    manualPrompt(sessionID) {
+      // Admission is not delivery. Never pause, enqueue, abort or schedule from this hook.
+      // OpenCode handles steer/queue at its normal boundaries; a matched synthetic
+      // execution or the monitor will continue the run when appropriate.
+      if (armed() && state.sessionID === sessionID) {
+        lastManualPromptAt=new Date(clock()).toISOString();manualPromptCount++;
+        trace("manual_prompt_observed",{manualPromptCount});
+      }
     },
     assertMutable(id, sessionID) {
       idOf(id);
@@ -940,12 +948,66 @@ function definition(name, description, properties, required, execute) {
 export const goalToolIDs = ["get_goal", "get_goal_history", "list_all_goals", "create_goal",
   "set_goal", "update_goal_objective", "update_goal_status", "update_goal", "stop_goal",
   "replace_goal", "update_goal_plan", "clear_goal"];
-export function filterGoalTools(event, run, mode, ids, initialized) {
-  const ownsRun = ["starting","running","waiting_for_user","waiting_for_tasks"].includes(run.phase) && event.sessionID === run.sessionID;
-  if (mode === "off" || (mode === "active" ? !ownsRun : !initialized)) return;
-  for (const id of ids) delete event.tools[id];
-  event.system.push({type:"text",text:"Beads is the sole task tracker. Do not maintain a parallel Goal plan or use Goal tools." +
-    (ownsRun && run.current ? " Current Beads task: " + run.current + (run.currentWaiting ? ". Waiting for user input; return control now without further modifying the task." : ". Read it with beads_get and beads_comments; it is already claimed. Work only on it and record the result using Beads.") : "")});
+// A project plugin's fixed Goal policy must not change with a run, session,
+// task, or .beads initialization. "active" blocks at execution instead.
+export function filterGoalTools(event, _run, mode, ids, _initialized) {
+  if (mode === "off") return;
+  if (mode === "project") for (const id of ids) delete event.tools[id];
+  event.system.push({type:"text",text:(mode==="project"?
+    "Beads is the sole task tracker in this project. Do not maintain a parallel Goal plan or use Goal tools. ":
+    "During a Beads autopilot run, Beads is the sole task tracker. Do not use parallel Goal tools in that run. ")+
+    "If Beads autopilot is running, consult beads_status for its current task and work only on that task. Respect user steering; use Beads to record results. If there is a pending user decision, do not bypass it."});
+}
+export function guardGoalExecution(event, run, mode, ids) {
+  if(mode==="active" && event.sessionID===run.sessionID &&
+      ["starting","running","waiting_for_user","waiting_for_tasks"].includes(run.phase) && ids.includes(event.tool))
+    throw new Error("Goal tool cannot run in the owning active Beads session. Use Beads tools instead.");
+}
+// V2.5 execute.after receives a normalized content array before the host
+// persists the tool result. Append a separate text part without rewriting the
+// output or old history. Do not impersonate a user message (some templates
+// change earlier reasoning when a new user role appears).
+export function appendReportReminder(event, getHint) {
+  if(event.status!=="completed" || event.codemode || !Array.isArray(event.result?.content))return false;
+  const hint=getHint(event.sessionID);
+  if(!hint)return false;
+  event.result={...event.result,content:[...event.result.content,
+    {type:"text",text:"[Beads automation reminder; not a new user request] "+hint}]};
+  return true;
+}
+export function keepBeadsCompactionContext(event) {
+  // Static for every compaction, even with no run. The actual cursor lives in
+  // plugin storage; no state-dependent system instruction invalidates a prefix.
+  event.system.push({type:"text",text:"If Beads is used in this conversation, preserve known epic/task IDs, pending user decisions and verification evidence in the summary. Read beads_status and beads_get after compaction for the actual cursor; do not reconstruct the issue tracker."});
+}
+const hash = value => createHash("sha256").update(JSON.stringify(value) ?? "undefined").digest("hex");
+// Opt-in hook-level diagnostics; never write prompt/tool content or headers.
+// Track a bounded LRU by session, with a bounded leading message hash list.
+export function createCacheDiagnostics(log = console) {
+  const prior=new Map();
+  return (event,reminderAdded=false)=>{
+    try {
+      const sessionID=event.sessionID;
+      const model=hash(event.model), system=hash(event.system), tools=hash(event.tools);
+      const messages=(event.messages??[]).slice(0,4096).map(({metadata,...message})=>hash(message));
+      const prev=prior.get(sessionID);
+      let common=0;
+      if(prev)while(common<messages.length&&common<prev.messages.length&&messages[common]===prev.messages[common])common++;
+      const record={event:"cache_context",sessionID,systemHash:system,toolsHash:tools,
+        systemChanged:prev?prev.system!==system:null,toolsChanged:prev?prev.tools!==tools:null,
+        modelChanged:prev?prev.model!==model:null,commonPrefixMessages:prev?common:null,
+        previousMessages:prev?.count??null,messages:event.messages?.length??0,
+        comparedMessages:messages.length,reminderAdded};
+      prior.delete(sessionID);prior.set(sessionID,{system,tools,model,messages,count:record.messages});
+      if(prior.size>32)prior.delete(prior.keys().next().value);
+      log.info?.("[Beads] "+JSON.stringify(record));
+      return record;
+    } catch(error) {
+      // Diagnostics must not change admission or model execution.
+      log.warn?.("[Beads] cache_context diagnostics unavailable");
+      return null;
+    }
+  };
 }
 
 // Public OpenCode V2 plugin API; no npm dependency is required for this JS entrypoint.
@@ -955,12 +1017,20 @@ export default {
     const directory = ctx.location.directory;
     const bd = makeBd(directory, ctx.options?.bdPath ?? "bd",
       positive(ctx.options?.timeoutMs, 30_000, 300_000), true, ctx.options?.nativeWaitingStatus === true);
-    const goalMode = ctx.options?.goalTools ?? "active";
+    let goalMode = ctx.options?.goalTools ?? "project";
     if (!["active","project","off"].includes(goalMode)) throw new Error("Invalid goalTools: use active, project or off");
+    if (goalMode==="active" && typeof ctx.tool.hook!=="function") {
+      // Older V2 hosts without execute.before cannot keep both an invariant
+      // schema and active-only blocking. Fail closed with fixed project policy.
+      console.warn("[Beads] tool.execute.before unavailable; using fixed project Goal policy.");
+      goalMode="project";
+    }
     const extraGoalTools = ctx.options?.extraGoalTools ?? [];
     if (!Array.isArray(extraGoalTools) || extraGoalTools.some(id => typeof id !== "string" || !id || id.startsWith("beads_")))
       throw new Error("extraGoalTools must be an array of non-Beads tool IDs");
     const goalIDs = [...new Set([...goalToolIDs, ...extraGoalTools])];
+    const cacheDiagnostics=ctx.options?.cacheDiagnostics === true;
+    const diagnose=cacheDiagnostics?createCacheDiagnostics():null;
     let notify, verifyNoGoal, status, runCommand, readDashboard;
     if (ctx.rpc?.register) {
       try {
@@ -988,12 +1058,12 @@ export default {
       waitTimeoutMs:positive(ctx.options?.waitTimeoutMs, 3_600_000, 86_400_000),
       pollIntervalMs:positive(ctx.options?.pollIntervalMs,15_000,3_600_000),
       reportIntervalMs:positive(ctx.options?.reportIntervalMs,1_200_000,86_400_000), notify, verifyNoGoal });
-    status = () => ({...pilot.snapshot(), initialized:bd.initialized(), goalTools:goalMode});
+    status = () => ({...pilot.snapshot(), initialized:bd.initialized(), goalTools:goalMode, cacheDiagnostics});
     await pilot.init();
     readDashboard=async sessionID=>{
       const info=await ctx.session.get({sessionID});
       if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
-      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,pluginVersion:"0.6.0"};
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.0"};
     };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
@@ -1102,24 +1172,32 @@ export default {
       ];
       for (const tool of tools) editor.add(tool);
     });
-    // Filter the actual request's tool snapshot, not the global registry.
-    await ctx.session.hook("context", event => {
-      filterGoalTools(event,pilot.snapshot(),goalMode,goalIDs,bd.initialized());
-      const hint=pilot.reminder(event.sessionID);
-      if(hint) event.system.push({type:"text",text:hint});
-    });
-    // Normal user messages pause the run. Synthetic continuation messages bypass this hook.
-    await ctx.session.hook("prompt", event =>
-      pilot.manualPrompt(event.sessionID).catch(error => console.error("[Beads] " + error.message)));
-    if (process.env.BEADS_DISABLE_COMPACT !== "1") {
-      await ctx.session.hook("compaction", event => {
-        const run = pilot.snapshot();
-        if (run.sessionID === event.sessionID && run.phase !== "stopped")
-          event.system.push({type:"text",text:"Retain Beads run cursor in the summary: epic " +
-            run.epicID + ", current task " + (run.current ?? "none") +
-            ". Read the task with beads_get; do not reconstruct the issue tracker."});
-      });
+    // V2.5 Promise adapter translates thrown errors in execute.before to a
+    // normal Tool.Error; this gate does not change model-visible definitions.
+    if(goalMode==="active"){
+      try {await ctx.tool.hook("execute.before",event=>guardGoalExecution(event,pilot.snapshot(),goalMode,goalIDs));}
+      catch {goalMode="project";console.warn("[Beads] tool.execute.before registration failed; using fixed project Goal policy.");}
     }
+    try {
+      if(typeof ctx.tool.hook!=="function")throw Error("unavailable");
+      await ctx.tool.hook("execute.after",event=>{
+        try {
+          if(appendReportReminder(event,pilot.reminder))
+            console.info("[Beads] report reminder appended to new tool result; sessionID="+event.sessionID);
+        } catch {console.warn("[Beads] report reminder unavailable; next task continuation retains report instructions.");}
+      });
+    } catch {console.warn("[Beads] tool.execute.after unavailable; reports requested in normal task continuation only.");}
+    // The request's Goal schema and system text are independent of run state.
+    await ctx.session.hook("context", event => {
+      filterGoalTools(event,null,goalMode,goalIDs);
+      // Read-only diagnostic at this layer. Reminders were appended once
+      // before tool-result persistence, not regenerated in this request.
+      if(diagnose)diagnose(event,JSON.stringify(event.messages?.at(-1)??null).includes("[Beads automation reminder; not a new user request]"));
+    });
+    // Ordinary user input keeps OpenCode's steer/queue delivery unchanged.
+    await ctx.session.hook("prompt", event => pilot.manualPrompt(event.sessionID));
+    if (process.env.BEADS_DISABLE_COMPACT !== "1")
+      await ctx.session.hook("compaction", keepBeadsCompactionContext);
     const controller = new AbortController();
     void (async () => {
       try {

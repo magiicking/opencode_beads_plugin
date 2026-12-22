@@ -102,7 +102,13 @@ Commands:
 | `/beads-resume` | Resume a paused run in its original session; reset turn/attempt counters. |
 | `/beads-stop` | Stop the run; does not release claims or abort an existing reply. |
 
-Manual user prompts pause auto-continuation so normal steering remains possible.
+Ordinary user prompts no longer pause auto-continuation (v0.7.0).
+OpenCode retains its normal steer/queue delivery policy; Beads observes admission
+without modifying the prompt, cancelling work, claiming another task or
+scheduling another model call. The normal inbox-delivery/execution-success
+correlation and idle wait remain in place. Explicit /beads-pause and /beads-stop
+still prevent continuation; an ordinary prompt cannot resume a paused/stopped run.
+Task questions/permissions still require the existing Beads comment protocol.
 Interrupting a running generation (Esc), session failure, archive, deletion,
 or move also pauses it. A message accepted by OpenCode before the pause may
 already be queued; use OpenCode's own interrupt/queue controls if necessary.
@@ -209,13 +215,16 @@ initiation, add a permission rule for action `beads_start`
 
 - Task state resides in Beads; the plugin stores the run cursor, counters and the durable question/reply ledger in OpenCode plugin storage.
 - The model receives one short task-ID continuation, not a regenerated goal or
-  task graph. It retains its existing session, model and agent. The context hook adds only a short current-task reminder and removes
-  configured conflicting Goal tools from outgoing requests; the compaction
-  hook adds a compact cursor to the compaction request. The legacy automatic `bd prime` injection is replaced
+  task graph. It retains its existing session, model and agent. The context hook applies
+  a fixed Goal policy; it does not insert current task IDs or timed reminders into
+  system instructions. Dynamic report reminders are appended once to a new
+  successful tool result before the host stores it, using execute.after.
+  The compaction hook uses a static instruction; actual cursor comes from
+  beads_status. The legacy automatic `bd prime` injection is replaced
   with the on-demand `beads_prime` tool in V2.
 - Selection checks both blocker-aware `bd ready` and the epic child tree,
   excludes unsafe/unsupported task types and tasks already assigned to another
-  actor, then sorts by priority, creation time, and ID. Nested epics are
+  actor, then sorts by priority, creation time, and ID. Nested epics
   and tasks are traversed at any depth (100-level safety limit). Parents become
   executable only when all descendants are closed. Epic containers are never
   auto-claimed or closed. See the hierarchy and forecasting section below.
@@ -232,7 +241,7 @@ initiation, add a permission rule for action `beads_start`
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. The end-to-end smoke test passed on
   Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1 before v0.3.0.
-  The v0.6.0 changes have unit/subprocess and mocked GUI host coverage and were checked against
+  The v0.7.0 changes have unit/subprocess and mocked GUI host coverage and were checked against
   the v2.5.0 source; repeat the live smoke test for this release.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
@@ -242,9 +251,9 @@ initiation, add a permission rule for action `beads_start`
 Advanced V2 package plugin options, if loading via a configured plugin package
 instead of direct file discovery: `bdPath` (absolute executable path),
 `timeoutMs`, `maxTurns`, `maxAttempts`, `waitTimeoutMs` (1–86,400,000 ms; default
-3,600,000), `pollIntervalMs` (default 15,000), `reportIntervalMs` (default 1,200,000; 1–86,400,000), `nativeWaitingStatus` (default false), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
+3,600,000), `pollIntervalMs` (default 15,000), `reportIntervalMs` (default 1,200,000; 1–86,400,000), `nativeWaitingStatus` (default false), `goalTools`, `extraGoalTools`, and `cacheDiagnostics` (default false). For a directly discovered file defaults
 apply; set options in the code only if needed. `BEADS_DISABLE_COMPACT=1` disables
-the compaction cursor hook.
+the static compaction guidance hook.
 
 ## Hierarchy, reports, effort and forecasts (v0.6.0)
 
@@ -282,11 +291,15 @@ an open nested epic cannot close until that epic is closed.
   restart on the same OpenCode worktree; they are not shared via bd-board.
   Board edits are sampled, so two edits between observations may appear
   as one; agent estimate changes also have native comments.
-- On the first normal context boundary the model is reminded to estimate and
-  report if missing; later reminders are eligible after `reportIntervalMs`
-  of attributable work since the last report/reminder. This is a short
-  instruction in the existing context hook, never a new inference call,
-  synthetic report-only turn, streaming interruption or watchdog.
+- The existing task continuation asks for estimate/report. At a successful
+  non-CodeMode tool boundary, the agent receives a first reminder if missing;
+  later reminders are eligible after `reportIntervalMs` of attributable work
+  since the last report/reminder. The V2.5 execute.after hook appends a text
+  part to the new tool result before it is stored; the original content,
+  structured output and metadata are preserved. No new user-role message,
+  inference call, synthetic report-only turn, streaming interruption or
+  watchdog. Without successful tools, the next existing task continuation
+  requests a report; older hosts without execute.after use this fallback.
   Example: `"options":{"reportIntervalMs":600000}` for ten minutes.
 - Desktop shows structural leaf completion, pending parent reviews, per-item
   history, estimates, time, reports and deadlines. Remaining effort sums
@@ -308,9 +321,9 @@ date and comments. Actual time and forecasts are plugin-specific, visible
 in Desktop, not new board columns. OpenCode V2 context hook runs immediately
 before dispatch. The live smoke test includes the real nested CLI workflow;
 run `npm run test:opencode` with OpenCode 2.5.0 and Beads on PATH. The
-v0.6.0 unit/mocked GUI suite is not a real Desktop or bd-board process test.
+v0.7.0 unit/mocked GUI suite is not a real Desktop or bd-board process test.
 
-## OpenCode Desktop 2.5.x (v0.6.0)
+## OpenCode Desktop 2.5.x (v0.7.0)
 
 This release targets the Electron GUI SDK at the upstream OpenCode **v2.5.0**
 tag. The server and TUI entries are unchanged in purpose. The package now
@@ -345,8 +358,7 @@ server and client slash commands differently. Start without arguments prompts
 for the epic ID (and optional currently assigned issue). Mutation buttons
 respect run ownership and are disabled during an outstanding command.
 
-The dashboard refreshes its current session every 15 seconds (read-only:
-one bd show for the current task; no LLM). It stops polling on disconnect,
+The dashboard refreshes its current session every 15 seconds (read-only Beads queries for current task and cached hierarchy; no LLM). It stops polling on disconnect,
 session switch or plugin unload. This is separate from the server monitor's
 configurable pollIntervalMs; closing the panel does not stop the autopilot.
 Tasks and question comments remain plain text; reply in bd-board as described
@@ -412,13 +424,80 @@ before start/resume and before/after idle wait; an active native goal is rejecte
 or pauses Beads. On older/incompatible hosts the check logs a warning;
 no Goal state is changed automatically.
 
-By default `goalTools: "active"` hides the exact known third-party Goal tool
-IDs only in the owning active Beads session. `"project"` hides them in
-initialized project requests, including outside autopilot; `"off"` disables
-the filter and native-Goal check. Set `extraGoalTools` to an array of other
-exact tool IDs if needed. This is a per-request context hook, not a global
-permission change, and does not unload the other plugin or cancel its own
-continuation loop. An in-flight model request cannot be retroactively changed.
+As of v0.7.0, the default `goalTools: "project"` hides the exact known
+third-party Goal tool IDs for all requests in this plugin's project, including
+before Beads initialization and while the run is paused or stopped. It no
+longer changes the schema upon transition between run states. Explicit
+`"active"` preserves active-owner-only blocking through the V2.5
+tool.execute.before hook: Goal schemas remain visible, but matching calls
+from the owning armed run are rejected normally. Other sessions can still
+use Goal tools. If that hook is unavailable, the plugin logs a warning and
+falls back to the fixed project policy. `"off"` disables both filtering and
+native-Goal check. Set `extraGoalTools` to an array of exact IDs if needed.
+This does not unload another plugin or cancel its own continuation loop.
+Changing the configuration may cause a one-time cache miss after reload.
+
+## Cache-friendly execution and diagnostics (v0.7.0)
+
+The reported symptom was ~99% cached input dropping twice to ~5.4% (20,800
+cached tokens of about 385,000). The previous plugin had concrete prefix
+instability: `goalTools: "active"` changed the advertised tool definitions
+when the run paused; the context hook also inserted the current issue ID,
+waiting state, and timer-triggered reminders into the system message. Both
+are plausible causes of a large prefix mismatch. They are **not a proven
+explanation** of the actual provider captures.
+
+The new design guarantees that this plugin does not vary system text or
+tool definitions in response to its run state, task ID, user steering or
+report timing (remove/disable other Goal plugins as appropriate).
+The task ID/acceptance instruction is appended as the existing queued
+synthetic continuation. Ordinary steering keeps the native delivery mode
+and does not send an extra synthetic message. Timed reports are included
+once in a newly produced tool result (not a transient user-role message,
+which could also affect chat templates that omit prior reasoning).
+The static compaction instruction no longer embeds the run cursor.
+Native RPC status/commands do not enter the model context. The legacy
+no-RPC fallback uses a non-resuming synthetic notice at the tail.
+
+Opt in to hook-level fingerprinting in your plugin options:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "github:magiicking/opencode_beads_plugin#main",
+      "options": {
+        "goalTools": "project",
+        "cacheDiagnostics": true
+      }
+    }
+  ]
+}
+```
+
+The `[Beads] {"event":"cache_context",...}` server log reports system and
+tool schema SHA-256 fingerprints, change flags, model change flag, number
+of equal leading messages compared with the previous request in the same
+session, message counts and whether the last message contains a report
+reminder. No prompt content, tool arguments, response content, tokens,
+credentials or HTTP headers are logged. Diagnostics are opt-in, keep
+only bounded hashes in memory (32 sessions, first 4096 messages), and
+never send an extra LLM request. The Desktop Diagnostics card and status
+also show observed manual prompt admissions (not necessarily delivery)
+and whether fingerprints are enabled.
+
+These are fingerprints **at this plugin's context hook**, not exact
+provider requests, tokenizer output, cached token counts, or a cache hit
+guarantee. Later hooks, provider templates, reasoning removal, automatic
+compaction, model switches, adapters, tool availability changes outside
+this plugin, and eviction can still change cache reuse. Compare exact
+provider captures of consecutive affected requests (system, ordered tool
+schemas, message prefix, model/template settings) to locate the first
+difference. No real provider recordings were available for the v0.7.0
+change. The integration smoke test collects actual model-facing requests
+against a local scripted model and injects ordinary steering during a
+synthetic task; run it with live OpenCode and Beads to validate your host.
+Neither the smoke test nor hash comparison measures actual KV cache hits.
 
 ## Tests
 
@@ -430,7 +509,7 @@ npm run test:opencode
 
 The smoke test needs `git`, `opencode`, and `bd`. It launches a private
 OpenCode server in a temporary Git repository, uses real Beads and a local
-scripted model, and verifies that the autopilot closes two tasks in one session
+scripted model, and verifies that the autopilot closes leaf, parent and sibling in one session, including ordinary steering without pause,
 without closing their epic. It does not use a paid provider or alter your
 OpenCode settings. On Windows, if `opencode` is installed as an npm shim,
 set `OPENCODE_SMOKE_BIN` to the underlying `.exe`. Set `BEADS_SMOKE_BIN` to the

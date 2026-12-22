@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import plugin, { createAutopilot, inspectEpic, makeBd, assertDescendantsClosed, filterGoalTools, goalToolIDs } from "./beads-autopilot.js";
+import plugin, { createAutopilot, inspectEpic, makeBd, assertDescendantsClosed, filterGoalTools, guardGoalExecution, goalToolIDs, appendReportReminder, keepBeadsCompactionContext, createCacheDiagnostics } from "./beads-autopilot.js";
 import { mkdtemp, mkdir, rm, writeFile, readFile, chmod, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,11 +88,11 @@ test("CLI error fails closed, not completed",async()=>{
     assert.match(f.p.snapshot().reason,/database down/);assert.equal(f.run().length,1);
   }finally{f.p.dispose()}
 });
-test("manual prompt, stop, and interruption terminate continuation",async()=>{
-  for(const mode of ["manual","stop","interrupt"]){
+test("explicit pause, stop, and interruption terminate continuation",async()=>{
+  for(const mode of ["pause","stop","interrupt"]){
     const f=fixture();try{
       await start(f);
-      if(mode==="manual") await f.p.manualPrompt(S);
+      if(mode==="pause") await f.p.commandPause(S);
       if(mode==="stop") await f.p.commandPause(S,true);
       if(mode==="interrupt") f.p.onEvent({type:"session.execution.interrupted",data:{sessionID:S}});
       f.done();await sleep(20);
@@ -161,12 +161,12 @@ test("argv runner rejects flag-shaped IDs and never evaluates a shell",async()=>
 
 test("V2 plugin registers commands/tools and status without model generation", async()=>{
   const directory=await mkdtemp(join(tmpdir(),"beads-plugin-"));
-  const commands=new Map(), tools=new Map(), hooks=new Map(), messages=[];
+  const commands=new Map(), tools=new Map(), hooks=new Map(), toolHooks=new Map(), messages=[];
   let subscriptionClosed=false;
   const ctx={
     location:{directory}, options:{}, storage:{async get(){},async set(){}},
     command:{async transform(fn){fn({add:c=>commands.set(c.name,c)})}},
-    tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})}},
+    tool:{async transform(fn){fn({add:t=>tools.set(t.name,t)})},async hook(name,fn){toolHooks.set(name,fn)}},
     session:{
       async hook(name,fn){hooks.set(name,fn)},
       async get({sessionID}){return {id:sessionID,location:{directory}}},
@@ -188,6 +188,15 @@ test("V2 plugin registers commands/tools and status without model generation", a
       assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
       assert.equal(hooks.has("prompt"),true);
       assert.equal(hooks.has("context"),true);
+      assert.equal(toolHooks.has("execute.after"),true);
+      const output={sessionID:S,status:"completed",result:{content:[{type:"text",text:"plain output"}]}};
+      const outputBefore=structuredClone(output);toolHooks.get("execute.after")(output);assert.deepEqual(output,outputBefore);
+      const draft={sessionID:S,prompt:{text:"normal input"},delivery:"steer"};
+      const draftBefore=structuredClone(draft);
+      await hooks.get("prompt")(draft);assert.deepEqual(draft,draftBefore);
+      const request=()=>({sessionID:S,system:[],messages:[],tools:{beads_get:{},get_goal:{}}});
+      const beforeInit=request();await hooks.get("context")(beforeInit);
+      assert.equal(beforeInit.tools.get_goal,undefined);
       assert.equal(JSON.parse((await tools.get("beads_status").execute({}, {sessionID:S})).content).phase,"inactive");
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
       assert.equal(messages.length,1);assert.equal(messages[0].resume,false);
@@ -195,6 +204,7 @@ test("V2 plugin registers commands/tools and status without model generation", a
       assert.match(messages[0].text,/"initialized":false/);
       await assert.rejects(tools.get("beads_get").execute({id:A},{sessionID:S}),/not initialized/);
       await mkdir(join(directory,".beads"));
+      const afterInit=request();await hooks.get("context")(afterInit);assert.deepEqual(afterInit,beforeInit);
       await commands.get("beads-status").execute({sessionID:S,prompt:{text:""}});
       assert.match(messages.at(-1).text,/"initialized":true/);
     } finally {dispose()}
@@ -345,15 +355,99 @@ test("session wait timeout pauses with diagnostic, without sending or losing cla
   }finally{f.p.dispose()}
 });
 
-test("request-scoped Goal filter preserves other tools and sessions",()=>{
-  const make=(sessionID=S)=>({sessionID,system:[],tools:{update_goal_plan:{},get_goal:{},beads_get:{},goal_unrelated:{},custom_goal:{}}});
-  const run={phase:"running",sessionID:S,current:A};
-  const e=make();filterGoalTools(e,run,"active",[...goalToolIDs,"custom_goal"],true);
-  assert.deepEqual(Object.keys(e.tools),["beads_get","goal_unrelated"]);
-  assert.match(e.system[0].text,/already claimed/);
-  const other=make("other");filterGoalTools(other,run,"active",goalToolIDs,true);assert.equal(other.system.length,0);
-  const off=make();filterGoalTools(off,run,"off",goalToolIDs,true);assert.equal(off.system.length,0);
-  const proj=make("other");filterGoalTools(proj,run,"project",goalToolIDs,true);assert.equal(proj.tools.get_goal,undefined);
+test("Goal tool schemas and system prefix are identical for all phases, tasks, sessions and initialization",()=>{
+  const make=(sessionID=S)=>({sessionID,system:[{type:"text",text:"host"}],tools:{update_goal_plan:{},get_goal:{},beads_get:{},goal_unrelated:{},custom_goal:{}}});
+  const ids=[...goalToolIDs,"custom_goal"];
+  for(const mode of ["active","project"]){
+    const baseline=make();filterGoalTools(baseline,{phase:"inactive"},mode,ids,false);
+    assert.deepEqual(Object.keys(baseline.tools),mode==="project"?["beads_get","goal_unrelated"]:Object.keys(make().tools));
+    for(const phase of ["starting","running","paused","stopped","waiting_for_user","waiting_for_tasks","completed"]){
+      for(const sessionID of [S,"other"])for(const current of [A,B,null])for(const initialized of [true,false]){
+        const request=make(sessionID);
+        filterGoalTools(request,{phase,sessionID:S,current,currentWaiting:true},mode,ids,initialized);
+        assert.deepEqual(request.system,baseline.system);
+        assert.deepEqual(request.tools,baseline.tools);
+      }
+    }
+  }
+  const off=make();filterGoalTools(off,{phase:"running",sessionID:S},"off",ids,true);
+  assert.deepEqual(off,make());
+});
+test("active Goal option keeps advertised schemas stable but blocks the exact tool only in the owning run",()=>{
+  const call={sessionID:S,tool:"get_goal"}, active={phase:"running",sessionID:S};
+  assert.throws(()=>guardGoalExecution(call,active,"active",goalToolIDs),/Goal tool cannot run/);
+  for(const phase of ["starting","waiting_for_tasks","waiting_for_user"])assert.throws(()=>guardGoalExecution(call,{...active,phase},"active",goalToolIDs),/Goal tool cannot run/);
+  for(const phase of ["paused","stopped","completed","inactive"])assert.doesNotThrow(()=>guardGoalExecution(call,{...active,phase},"active",goalToolIDs));
+  assert.doesNotThrow(()=>guardGoalExecution({...call,sessionID:"other"},active,"active",goalToolIDs));
+  assert.doesNotThrow(()=>guardGoalExecution({...call,tool:"other"},active,"active",goalToolIDs));
+  assert.doesNotThrow(()=>guardGoalExecution(call,active,"off",goalToolIDs));
+});
+test("report hints append once to newly completed tool content, preserve structured output and never add a user message",()=>{
+  const result={output:{ok:true},metadata:{test:1},content:[{type:"text",text:"original"}]};
+  const event={sessionID:S,status:"completed",codemode:false,result};
+  const before=structuredClone(result);
+  let asked=0;
+  assert.equal(appendReportReminder(event,sessionID=>{assert.equal(sessionID,S);asked++;return "report A"}),true);
+  assert.deepEqual(result,before);
+  assert.deepEqual(event.result.output,before.output);
+  assert.deepEqual(event.result.metadata,before.metadata);
+  assert.deepEqual(event.result.content.slice(0,-1),before.content);
+  assert.match(event.result.content.at(-1).text,/report A/);
+  assert.equal(appendReportReminder(event,()=>null),false);
+  for(const incompatible of [{...event,codemode:true},{...event,status:"error"},{...event,result:{content:"bad"}}])
+    assert.equal(appendReportReminder(incompatible,()=>{assert.fail("should not consume reminder")}),false);
+  assert.equal(asked,1);
+  const a={system:[],sessionID:S},b={system:[],sessionID:"other"};
+  keepBeadsCompactionContext(a);keepBeadsCompactionContext(b);assert.deepEqual(a.system,b.system);
+});
+test("opt-in cache diagnostics identify changed prefix and tool schema without logging message contents",()=>{
+  const logs=[],diag=createCacheDiagnostics({info:x=>logs.push(x)});
+  const req={sessionID:S,model:{providerID:"local",modelID:"test"},system:[{type:"text",text:"PRIVATE_SYSTEM"}],
+    tools:{beads_get:{description:"PRIVATE_SCHEMA"}},messages:[{role:"user",content:[{type:"text",text:"PRIVATE_MESSAGE"}]}]};
+  let d=diag(req);assert.equal(d.systemChanged,null);
+  req.messages.push({role:"assistant",content:[{type:"text",text:"PRIVATE_REPLY"}]});
+  d=diag(req,true);assert.equal(d.systemChanged,false);assert.equal(d.toolsChanged,false);
+  assert.equal(d.commonPrefixMessages,1);assert.equal(d.reminderAdded,true);
+  req.messages[0].content[0].text="PRIVATE_CHANGED";req.system.push({type:"text",text:"PRIVATE_EDIT"});
+  req.tools.other={};d=diag(req);assert.equal(d.commonPrefixMessages,0);assert.equal(d.systemChanged,true);assert.equal(d.toolsChanged,true);
+  assert.ok(logs.every(x=>!x.includes("PRIVATE")));
+  assert.equal(diag({...req,sessionID:"other"}).commonPrefixMessages,null);
+});
+test("ordinary steering keeps running, current ownership, retry budget and one continuation",async()=>{
+  const f=fixture();try{
+    await start(f);
+    const before=f.p.snapshot();
+    await f.p.manualPrompt(S);await f.p.manualPrompt("other");
+    const now=f.p.snapshot();assert.equal(now.phase,"running");assert.equal(now.current,A);
+    assert.equal(now.turns,before.turns);assert.equal(now.attempts,before.attempts);assert.equal(now.manualPromptCount,1);
+    // Explicit invocation during delivered work cannot duplicate the queued continuation.
+    await f.p.dispatch();assert.equal(f.run().length,1);
+    await f.p.closeTask(A,"verified after steering",S);
+    f.done();await until(()=>f.run().length===2);assert.equal(f.p.snapshot().current,B);assert.deepEqual(f.claims,[A,B]);
+    await f.p.commandPause(S);await f.p.manualPrompt(S);f.done();await sleep(20);
+    assert.equal(f.p.snapshot().phase,"paused");assert.equal(f.run().length,2);
+  }finally{f.p.dispose()}
+});
+test("manual prompt during idle wait never aborts selection or sends premature synthetic input",async()=>{
+  const f=fixture();let release,waiting=false,aborted=false;
+  f.session.wait=async(_,opts)=>{waiting=true;opts.signal.addEventListener("abort",()=>aborted=true,{once:true});await new Promise(r=>release=r);};
+  try{
+    await f.p.init();await f.p.start(S,E);await until(()=>waiting);
+    await f.p.manualPrompt(S);assert.equal(f.p.snapshot().phase,"running");assert.equal(aborted,false);assert.equal(f.run().length,0);
+    // User can finish the already claimed task during the ordinary turn.
+    await f.p.closeTask(A,"finished by user-steered turn",S);release();
+    await until(()=>f.run().length===1);assert.equal(f.p.snapshot().current,B);assert.match(f.run()[0].text,/proj-b/);
+  }finally{f.p.dispose()}
+});
+test("ordinary prompt while waiting or stopped does not itself wake or resume the autopilot",async()=>{
+  const f=fixture({items:[task(A,"blocked")]});try{
+    await start(f);assert.equal(f.p.snapshot().phase,"waiting_for_tasks");
+    f.p.manualPrompt(S);assert.equal(f.p.snapshot().phase,"waiting_for_tasks");
+    assert.equal(f.run().length,0);
+    f.map.get(A).status="open";await f.p.poll();await until(()=>f.run().length===1);
+    await f.p.commandPause(S,true);f.p.manualPrompt(S);f.done();await f.p.poll();
+    assert.equal(f.p.snapshot().phase,"stopped");assert.equal(f.run().length,1);
+  }finally{f.p.dispose()}
 });
 
 test("native notification bypasses synthetic and does not invoke model",async()=>{
@@ -417,7 +511,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
       const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
-      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.6.0");
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.0");
       await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
       await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();

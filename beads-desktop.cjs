@@ -221,6 +221,8 @@ module.exports = Plugin.define({
           nodes.push(card("Waiting for user ("+data.pendingQuestions+")",...(qs.length?qs:[element("p","No pending questions.","beads-muted")])));
           nodes.push(card("Diagnostics",element("p","Stage: "+(data.stage??"—")),element("p","Last monitor: "+(data.lastPoll??"—")),
             element("p","Monitor interval: "+data.pollIntervalMs+" ms · v"+data.pluginVersion,"beads-muted"),
+            element("p","User prompt admissions: "+(data.manualPromptCount??0)+" · last: "+date(data.lastManualPromptAt),"beads-muted"),
+            element("p","Cache context diagnostics: "+(data.cacheDiagnostics?"enabled (server log)":"off"),"beads-muted"),
             ...(data.monitorError||data.detailError||data.progressError?[element("p",[data.monitorError,data.detailError,data.progressError].filter(Boolean).join("\n"),"beads-error")]:[])));
         }
         if(same&&state.error&&data)nodes.push(element("p",state.error,"beads-error"));

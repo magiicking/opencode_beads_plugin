@@ -13,7 +13,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 const base={phase:"running",sessionID:"session-a",epicID:"epic",current:"task-a",stage:"awaiting_execution",
   initialized:true,ownsRun:true,currentTask:{title:"Example task",priority:1,status:"in_progress"},
   pendingQuestions:1,questions:[{id:"q1",task:"task-b",kind:"permission",question:"May I migrate?",phase:"pending"}],
-  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.6.0"};
+  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.0",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
 function harness({response=async()=>({text:JSON.stringify(base)}),command=async()=>({text:'{"phase":"paused"}'})}={}){
   const contributions=new Map(),calls=[],opened=[],toasts=[],cleanups=[],timers=new Map(),effects=[],listeners=new Map();
   let selected,seq=0,contract;
@@ -69,7 +69,7 @@ test("status opens actual panel with priority, pending permission and diagnostic
     await flush();await h.cmd("beads-status").run();
     await flush();const p=h.panel();const text=h.textTree(p);
     assert.match(text,/P1/);assert.match(text,/May I migrate/);assert.match(text,/@agent approve q1/);
-    assert.match(text,/Last monitor: 2026/);assert.equal(h.opened[0].key,"beads.autopilot:main");
+    assert.match(text,/Last monitor: 2026/);assert.match(text,/User prompt admissions: 2/);assert.match(text,/Cache context diagnostics: enabled/);assert.equal(h.opened[0].key,"beads.autopilot:main");
     assert.equal(h.calls.every(c=>c.kind==="dashboard"),true);
     assert.equal(h.calls[0].opts.location.directory,"C:\\project-a");
   }finally{h.dispose()}
