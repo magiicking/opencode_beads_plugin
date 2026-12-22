@@ -115,6 +115,11 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
     async children(id, signal) {
       return rows((await json(["list", "--parent", idOf(id), "--status", "all", "--limit", "0"], signal)) ?? []);
     },
+    async all(signal) { return rows((await json(["list","--status","all","--limit","0"],signal)) ?? []); },
+    async releaseParent(id, assignee, signal) {
+      await json(["update",idOf(id),"--status=open","--assignee=","--if-status=in_progress","--if-assignee="+(assignee||"")],signal);
+      return this.get(id,signal);
+    },
     async ready(id, signal) {
       return rows((await json(["ready", "--parent", idOf(id), "--limit", "0", "--unassigned"], signal)) ?? []);
     },
@@ -156,7 +161,8 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
       for (const [k,v] of Object.entries(fields)) {
         if (k==="priority") {
           if (!Number.isInteger(v)||v<0||v>4) throw Error("Priority must be an integer 0..4");
-        } else if (["title","description","acceptance"].includes(k)) textOf(v,k,k==="title"?500:8000);
+        } else if (k==="estimate") positive(v,undefined,10_000_000);
+        else if (["title","description","acceptance"].includes(k)) textOf(v,k,k==="title"?500:8000);
         else throw Error("Unsupported update field: "+k);
         args.push("--"+k+"="+v);
       }
@@ -169,10 +175,11 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
       return this.get(id,signal);
     },
     async note(id, note, signal) { await json(["update", idOf(id), "--append-notes=" + textOf(note, "note")], signal); },
-    async create(title, description, type, parent, signal) {
+    async create(title, description, type, parent, signal, estimate) {
       const args = ["create", "--title=" + textOf(title, "title", 500),
         "--description=" + textOf(description, "description"), "--type", type];
       if (parent) args.push("--parent", idOf(parent));
+      if (estimate!==undefined) args.push("--estimate="+positive(estimate,undefined,10_000_000));
       const result = await json(args, signal);
       const issue = rows(Array.isArray(result) ? result : [result])[0];
       if (!issue) throw new Error("Missing created issue");
@@ -184,46 +191,165 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
   };
 }
 
-// The tree is queried locally, never injected into the model. Only nested epics are traversed.
-// A ready candidate must also be a member of the independently queried epic tree.
-export async function inspectEpic(bd, epicID, signal) {
-  const epic = await bd.get(epicID, signal);
-  if (typeOf(epic) !== "epic") throw new Error("Not an epic: " + epicID);
-  const items = new Map(), runnable = new Set(), visited = new Set();
-  async function visit(parent, openAncestors) {
-    if (visited.has(parent)) throw new Error("Cycle/duplicate epic: " + parent);
-    if (visited.size >= 1000) throw new Error("Too many nested epics");
-    visited.add(parent);
-    for (const item of await bd.children(parent, signal)) {
-      if (item.id === epicID || items.has(item.id)) throw new Error("Invalid epic tree: " + item.id);
-      items.set(item.id, item);
-      if (typeOf(item) === "epic") {
-        await visit(item.id, openAncestors && !terminal(item) && !["blocked", "deferred"].includes(item.status));
-      } else if (openAncestors && allowedTypes.has(typeOf(item))) {
-        runnable.add(item.id);
-      }
+// Use explicit Beads parent relations, never infer hierarchy from ID punctuation.
+const availableAncestor = i => ["open","in_progress"].includes(i.status) && !i.labels?.includes("waiting-for-user");
+const taskOrder = (a,b) => (a.priority ?? 99)-(b.priority ?? 99) ||
+  (a.created_at ?? "").localeCompare(b.created_at ?? "") || (a.id<b.id?-1:a.id>b.id?1:0);
+async function inspectTree(bd, root, signal) {
+  const items=new Map(), parents=new Map(), depths=new Map(), branches=new Set(), unfinishedBranches=new Set(),
+    runnable=new Set(), invalidClosedParents=new Set();
+  let grouped;
+  if (bd.all) {
+    grouped=new Map();
+    for(const i of await bd.all(signal)) if(i.parent) {
+      if(!grouped.has(i.parent)) grouped.set(i.parent,[]);
+      grouped.get(i.parent).push(i);
     }
   }
-  await visit(epicID, !terminal(epic) && !["blocked", "deferred"].includes(epic.status));
-  const pending = [...items.values()].filter(i => typeOf(i) !== "epic" && !terminal(i));
-  const ready = terminal(epic) ? [] : (await bd.ready(epicID, signal))
-    .filter(i => runnable.has(i.id) && items.get(i.id)?.status === "open" &&
-      i.status === "open" && !i.assignee && !items.get(i.id)?.assignee && !items.get(i.id)?.labels?.includes("waiting-for-user"))
-    .sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99) ||
-      (a.created_at ?? "").localeCompare(b.created_at ?? "") ||
-      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { epic, items, runnable, pending, ready };
+  async function visit(parent,depth,ancestorsOpen) {
+    signal?.throwIfAborted();
+    if(depth>100 || items.size>100000) throw Error("Beads tree exceeds safety limit");
+    const children=(grouped?grouped.get(parent.id)??[]:await bd.children(parent.id,signal)).slice().sort(taskOrder);
+    let unfinished=false;
+    if(children.length) branches.add(parent.id);
+    for(const child of children) {
+      if(child.id===root.id||items.has(child.id)) throw Error("Invalid Beads tree: "+child.id);
+      items.set(child.id,child);parents.set(child.id,parent.id);depths.set(child.id,depth);
+      const descendantsOpen=await visit(child,depth+1,ancestorsOpen&&availableAncestor(child));
+      if(descendantsOpen||!terminal(child)) unfinished=true;
+      if(ancestorsOpen&&allowedTypes.has(typeOf(child))&&!descendantsOpen) runnable.add(child.id);
+    }
+    if(unfinished) {
+      unfinishedBranches.add(parent.id);
+      if(terminal(parent)) invalidClosedParents.add(parent.id);
+    }
+    return unfinished;
+  }
+  await visit(root,1,availableAncestor(root));
+  return {items,parents,depths,branches,unfinishedBranches,runnable,invalidClosedParents};
+}
+export async function assertDescendantsClosed(bd,id,signal) {
+  const root=await bd.get(id,signal), tree=await inspectTree(bd,root,signal);
+  if(tree.unfinishedBranches.has(id)) throw Error("Cannot close "+id+": unfinished descendants remain");
+}
+export async function inspectEpic(bd, epicID, signal) {
+  const epic=await bd.get(epicID,signal);
+  if(typeOf(epic)!=="epic") throw Error("Not an epic: "+epicID);
+  const tree=await inspectTree(bd,epic,signal);
+  const pending=[...tree.items.values()].filter(i=>typeOf(i)!=="epic"&&!terminal(i));
+  const ready=terminal(epic)?[]:(await bd.ready(epicID,signal))
+    .filter(i=>tree.runnable.has(i.id)&&tree.items.get(i.id)?.status==="open"&&
+      i.status==="open"&&!i.assignee&&!tree.items.get(i.id)?.assignee&&!tree.items.get(i.id)?.labels?.includes("waiting-for-user"))
+    .sort(taskOrder);
+  return {epic,...tree,pending,ready};
+}
+const nativeEstimate=i=>Number.isInteger(i.estimated_minutes)&&i.estimated_minutes>0?i.estimated_minutes:null;
+const minutes=ms=>Math.round(ms/6000)/10;
+export function summarizeProgress(view, ledger, now, running, held=()=>false, current=null) {
+  let totalLeaves=0,closedLeaves=0,actualMs=0,remainingMs=0,unknown=0,reviews=0,blocked=0;
+  const list=[];
+  for(const i of view.items.values()) {
+    const w=ledger.get(i.id), actual=w?.actualMs??0, branch=view.branches.has(i.id), work=typeOf(i)!=="epic";
+    const estimate=nativeEstimate(i), review=branch&&work;
+    let remaining=null;
+    if(work) {
+      actualMs+=actual;
+      if(!branch){totalLeaves++;if(terminal(i))closedLeaves++;}
+      if(!terminal(i)) {
+        if(review)reviews++;
+        // Parent budgets encompass children; only an explicit final-review estimate is additive.
+        const effective=review?(w?.reviewEstimate??null):estimate;
+        const spent=review?Math.max(0,actual-(w?.reviewBaselineMs??0)):actual;
+        if(effective!==null&&effective*60000>spent){remaining=effective*60000-spent;remainingMs+=remaining;}
+        else unknown++;
+        let ancestor=view.parents.get(i.id), inaccessible=false;
+        while(ancestor){const parent=ancestor===view.epic.id?view.epic:view.items.get(ancestor);
+          if(!availableAncestor(parent)||held(ancestor)){inaccessible=true;break;}ancestor=view.parents.get(ancestor);}
+        if(!availableAncestor(i)||held(i.id)||inaccessible||!allowedTypes.has(typeOf(i))||
+            (!view.runnable.has(i.id)&&!review)||(i.assignee&&i.status==="open"))blocked++;
+      }
+    }
+    if(list.length<200) list.push({...brief(i),parent:view.parents.get(i.id),depth:view.depths.get(i.id),branch,
+      estimatedMinutes:estimate,actualMinutes:minutes(actual),remainingMinutes:remaining===null?null:minutes(remaining),
+      etaAt:running&&current===i.id&&remaining!==null&&i.status==="in_progress"?new Date(now+remaining).toISOString():null,
+      dueAt:i.due_at??null,lastReportAt:w?.lastReportAt??null,lastReport:w?.lastReport??null,
+      estimateHistory:(w?.estimates??[]).slice(-10)});
+  }
+  const eligible=running&&!blocked&&!unknown&&!view.invalidClosedParents.size&&view.pending.length>0;
+  return {epic:brief(view.epic),dueAt:view.epic.due_at??null,totalLeaves,closedLeaves,actualMinutes:minutes(actualMs),
+    remainingKnownMinutes:minutes(remainingMs),unknownEstimates:unknown,pendingReviews:reviews,blocked,
+    etaAt:eligible?new Date(now+remainingMs).toISOString():null,
+    conditionalEtaAt:running&&remainingMs>0?new Date(now+remainingMs).toISOString():null,
+    invalidClosedParents:[...view.invalidClosedParents],totalItems:view.items.size,rows:list};
 }
 
-export function createAutopilot({ bd, storage, session, directory, maxTurns = 100, maxAttempts = 3, waitTimeoutMs = 3_600_000, pollIntervalMs = 15_000, log = console, notify, verifyNoGoal = async () => {} }) {
+export function createAutopilot({ bd, storage, session, directory, maxTurns = 100, maxAttempts = 3, waitTimeoutMs = 3_600_000, pollIntervalMs = 15_000, reportIntervalMs = 1_200_000, clock = Date.now, log = console, notify, verifyNoGoal = async () => {} }) {
   // A single active run per location. Restart is fail-safe: explicitly resume, never wake on load.
   const key = "run:" + directory, questionKey = "questions:" + directory;
+  const workKey="work:"+directory;
+  const ledger=new Map(), reminded=new Map();
+  let workSaveChain=Promise.resolve(), working=null, lastView=null, viewAt=0;
+  const initialHints=new Set();
+  const workFor=id=>{
+    if(!ledger.has(id)) ledger.set(id,{actualMs:0,estimates:[]});
+    return ledger.get(id);
+  };
+  function saveWork() {
+    const value=structuredClone([...ledger]);
+    const next=workSaveChain.catch(()=>{}).then(()=>storage.set(workKey,value));
+    workSaveChain=next;return next;
+  }
+  function persistWork() {void saveWork().catch(e=>{log.error?.("[Beads] Work ledger: "+e.message);});}
+  function checkpoint() {
+    if(!working)return;
+    const now=clock(), elapsed=Math.max(0,now-working.since);
+    working.since=now;
+    if(elapsed){workFor(working.id).actualMs+=elapsed;persistWork();}
+  }
+  function endWork(){checkpoint();working=null;}
+  function beginWork(id){if(working?.id===id)return;endWork();if(id)working={id,since:clock()};}
+  function recordEstimate(id,value,source,reason) {
+    const w=workFor(id), prior=w.estimates.at(-1);
+    if((prior?.minutes===value && source!=="review") || (!prior&&value===null))return false;
+    w.estimates.push({at:new Date(clock()).toISOString(),minutes:value,source,reason:reason??null});
+    if(source!=="review"){delete w.reviewEstimate;delete w.reviewBaselineMs;}
+    return true;
+  }
+  function observe(view) {
+    lastView=view;viewAt=clock();let dirty=false;
+    for(const i of view.items.values()) if(typeOf(i)!=="epic") {
+      dirty=recordEstimate(i.id,nativeEstimate(i),"observed")||dirty;
+      const w=workFor(i.id);
+      if(view.unfinishedBranches.has(i.id)&&w.reviewEstimate!==undefined){
+        delete w.reviewEstimate;delete w.reviewBaselineMs;dirty=true;
+      }
+    }
+    if(dirty)persistWork();
+  }
+  const progressOf=view=>summarizeProgress(view,ledger,clock(),active(),held,state?.current);
+  function reminder(sessionID){
+    if(!active()||state?.sessionID!==sessionID||!state.current||held(state.current))return null;
+    checkpoint();
+    const id=state.current,w=workFor(id), interval=reportIntervalMs;
+    const anchor=Math.max(w.reportAtActualMs??0,reminded.get(id)??0);
+    if(!initialHints.has(id)){
+      initialHints.add(id);
+      if(!w.estimates.length||!w.lastReportAt) {
+        reminded.set(id,w.actualMs);
+        return "Beads task "+id+": set an initial beads_estimate if missing, and post a short beads_report describing the intended work or first verified milestone. Work on this task only.";
+      }
+    }
+    if(w.actualMs-anchor<interval)return null;
+    reminded.set(id,w.actualMs);
+    return "Beads task "+id+": at this safe boundary, post a brief beads_report with completed work, evidence and next step. Revise estimate with beads_estimate if needed; then continue. Do not rewrite the plan.";
+  }
   let questions = [], questionChain = Promise.resolve(), monitorTimer, polling = false;
   let lastPoll = null, monitorError = null, lastNotice = null;
   const waiting = () => ["waiting_for_user","waiting_for_tasks"].includes(state?.phase);
   const armed = () => active() || waiting();
   const unresolved = q => ["creating","pending","resolving"].includes(q.phase);
   const held = id => questions.some(q=>q.task===id && (unresolved(q) || q.phase==="denied"));
+  const eligibleScope=(view,id)=>{while(id){if(held(id))return false;id=view.parents.get(id);}return !held(view.epic.id);};
   const label = i => Array.isArray(i.labels) && i.labels.includes("waiting-for-user");
   const tx = fn => {
     const next = questionChain.catch(()=>{}).then(fn);
@@ -313,11 +439,15 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     const alive=()=>!disposed&&revision===token&&armed();
     try {
       monitorError=null;lastPoll=new Date().toISOString();
+      checkpoint();
       await reconcile(alive);
-      if(!alive() || !waiting() || busy) return;
+      if(!alive() || busy) return;
       const view=await inspectEpic(bd,state.epicID);
-      if(!alive() || !waiting() || busy) return;
-      if(terminal(view.epic)||!view.pending.length||view.ready.some(i=>!held(i.id))) {
+      if(!alive()||busy) return;
+      observe(view);
+      if(working){const i=view.items.get(working.id);if(!i||i.status!=="in_progress"||i.assignee!==state.currentAssignee||!eligibleScope(view,i.id))endWork();}
+      if(!waiting() || busy) return;
+      if(terminal(view.epic)||!view.pending.length||view.ready.some(i=>eligibleScope(view,i.id))) {
         state.phase="running";state.reason=null;stage("monitor_wake");await save();
         if(alive()) schedule();
       } else {
@@ -332,7 +462,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   let activeAbort = null, awaitingTurn = false, inboxID = null, delivered = false, admissionEvents = null;
   let lastEventSeq = -1;
   const eventIDs = new Set();
-  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
+  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, reportIntervalMs, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
   const active = () => ["starting", "running"].includes(state?.phase);
   const trace = (event, extra = {}) => log.info?.("[Beads] " + JSON.stringify({
     event, phase:state?.phase ?? "inactive", stage:state?.stage ?? null,
@@ -367,6 +497,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   }
   async function pause(reason, phase = "paused", notify = true) {
     if (!state) return;
+    endWork();
     invalidate();
     state.phase = phase;
     state.reason = reason;
@@ -376,6 +507,8 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (notify) await report(owner, reason);
   }
   async function init() {
+    const storedWork=await storage.get(workKey);
+    if(Array.isArray(storedWork)) for(const [id,w] of storedWork) ledger.set(id,w);
     const storedQuestions=await storage.get(questionKey);
     if(Array.isArray(storedQuestions)) questions=storedQuestions;
     const stored = await storage.get(key);
@@ -396,6 +529,8 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       stage("selecting");
       const view = existingView ?? await inspectEpic(bd, state.epicID, controller.signal);
       if (!alive()) return;
+      observe(view);
+      if(view.invalidClosedParents.size){await pause("Closed parent has unfinished descendants: "+[...view.invalidClosedParents].join(", "));return;}
       if (terminal(view.epic)) {
         await pause(view.pending.length ? "Epic is closed but still has unfinished children." : "Epic is closed.", view.pending.length ? "paused" : "completed");
         return;
@@ -410,6 +545,19 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       let next = state.current ? view.items.get(state.current) : null;
       if (next && terminal(next)) {
         next = null; state.current = null; state.currentAssignee = null; state.attempts = 0;
+      }
+      if(next && view.unfinishedBranches.has(next.id) && next.status==="in_progress") {
+        if(!eligibleScope(view,next.id)||!next.assignee||next.assignee!==state.currentAssignee) {
+          await pause("Parent assignment changed or is held: "+next.id);return;
+        }
+        const released=await bd.releaseParent(next.id,next.assignee,controller.signal);
+        if(!alive())return;
+        if(released.status!=="open"||released.assignee) throw Error("Could not release decomposed parent "+next.id);
+        trace("parent_released",{task:next.id});
+        state.current=null;state.currentAssignee=null;state.attempts=0;next=null;
+        await save();
+        if(!alive())return;
+        return selectTask(controller,alive);
       }
       if (state.current && (!next || (!view.runnable.has(state.current)&&!["blocked","waiting_for_user","deferred"].includes(next.status)))) {
         await pause("Current task was removed from the executable epic scope; review manually.");
@@ -428,13 +576,13 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         await pause("Current task assignment changed or is unknown; select it explicitly with /beads-start EPIC CURRENT.");
         return;
       }
-      if (next && held(next.id)) { await pause("Current task has an unresolved question; inspect Beads and question ledger.");return; }
+      if (next && !eligibleScope(view,next.id)) { await pause("Current task has an unresolved question; inspect Beads and question ledger.");return; }
       if (next && state.attempts >= maxAttempts) {
         await pause("Task " + next.id + " did not close after " + maxAttempts + " continuation turns.");
         return;
       }
       if (!next) {
-        next = view.ready.find(i=>!held(i.id));
+        next = view.ready.find(i=>eligibleScope(view,i.id));
         if (!next) {
           const phase=questions.some(q=>unresolved(q)&&view.items.has(q.task))?"waiting_for_user":"waiting_for_tasks";
           await pause("No ready, unassigned tasks; "+view.pending.length+" unfinished. Monitoring Beads.",phase);return;
@@ -478,6 +626,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         throw error;
       }
       if (!alive()) return;
+      endWork();
       await verifyNoGoal(owner);
       if (!alive()) return;
       await reconcile(alive,controller.signal);
@@ -495,6 +644,8 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         text: "Beads autopilot: execute task " + next.id +
           ". Read it with beads_get. Implement and verify its acceptance criteria. " +
           "Read beads_comments for user answers. Use beads_ask_user for questions or explicit permission; then return without working on another task. " +
+          "Set an initial estimate with beads_estimate if absent; use beads_report for concrete milestones and revised estimates when needed. " +
+          (lastView?.branches.has(next.id)?"All descendants are closed; verify the parent as a whole; estimate remaining review time with beads_estimate. ":"Split genuinely large tasks via beads_add_subtask and return after planning; do not execute the children in this turn. ") +
           "Use beads_close only after verification, beads_note for progress, or beads_block for technical blockers. " +
           "Work only on this task; return when done or blocked.",
         delivery: "queue", resume: true,
@@ -532,7 +683,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (terminal(view.epic)) throw new Error("Epic is closed");
     if (current) {
       const issue = view.items.get(idOf(current));
-      if (!issue || held(current) || !view.runnable.has(current) || issue.status !== "in_progress")
+      if (!issue || !eligibleScope(view,current) || !view.runnable.has(current) || issue.status !== "in_progress")
         throw new Error("Explicit current task must be an in-progress child of this epic");
     }
     if (disposed || busy || armed()) throw new Error("Autopilot already running; pause first.");
@@ -555,7 +706,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       if(!alive()) return;
       const next = await selectTask(controller, alive, view);
       if (!next || !alive()) return;
-      state.phase = "running"; stage("waiting_for_idle");
+      state.phase = "running"; beginWork(next.id); stage("waiting_for_idle");
       await save();
       if (alive()) schedule();
     } catch (error) {
@@ -596,7 +747,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       return;
     }
     if (event.type === "session.inbox.delivered" && event.data.inboxID === inboxID) {
-      delivered = true; stage("awaiting_execution"); return;
+      delivered = true; beginWork(state.current); stage("awaiting_execution"); return;
     }
     if (event.type === "session.execution.succeeded" && delivered && event.id && !eventIDs.has(event.id)) {
       const seq = event.durable?.seq;
@@ -605,16 +756,79 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         lastEventSeq = seq;
       }
       eventIDs.add(event.id);
+      endWork();
       awaitingTurn = false; inboxID = null; delivered = false;
       if (eventIDs.size > 2048) eventIDs.delete(eventIDs.values().next().value);
       schedule();
     }
   }
   return {
-    init, start, resume, onEvent, snapshot, dispatch, poll,
+    init, start, resume, onEvent, snapshot, dispatch, poll, reminder,
+    async progress(epicID,signal) {
+      const view=await inspectEpic(bd,epicID,signal);
+      checkpoint();
+      // Only the active epic may replace the cached dispatch view.
+      if(state?.epicID===epicID) observe(view);
+      return {...summarizeProgress(view,ledger,clock(),active()&&state?.epicID===epicID,held,state?.current),pending:view.pending.length,ready:view.ready.length};
+    },
+    async addSubtask(parent,title,description,estimate,sessionID,signal) {
+      this.assertMutable(parent,sessionID);
+      const issue=await bd.get(parent,signal);
+      this.assertMutable(parent,sessionID);
+      if(!availableAncestor(issue))throw Error("Parent must be open or in progress");
+      const child=await bd.create(title,description,"task",parent,signal,estimate);
+      if(estimate!==undefined){recordEstimate(child.id,estimate,"initial");await saveWork();}
+      viewAt=-Infinity;
+      return {...child,next:active()?"Finish decomposition and return; autopilot selects descendants at the next safe boundary.":undefined};
+    },
+    async closeTask(id,reason,sessionID,signal) {
+      this.assertMutable(id,sessionID);
+      await assertDescendantsClosed(bd,id,signal);
+      this.assertMutable(id,sessionID);
+      await bd.close(id,reason,signal);
+      if(working?.id===id)endWork();
+      viewAt=-Infinity;
+      return {id,status:"closed"};
+    },
+    async blockTask(id,reason,sessionID,signal){
+      this.assertMutable(id,sessionID);await bd.block(id,reason,signal);if(working?.id===id)endWork();viewAt=-Infinity;return {id,status:"blocked"};
+    },
+    async progressReport(id,summary,next,sessionID,signal) {
+      this.assertMutable(id,sessionID);textOf(summary,"report",4000);
+      if(next!==undefined)textOf(next,"next step",2000);
+      const text=summary+(next?"\nNext: "+next:"");
+      await bd.comment(id,"[beads-agent report]\n"+text,signal);
+      checkpoint();const w=workFor(id);
+      w.lastReportAt=new Date(clock()).toISOString();w.lastReport=text;w.reportAtActualMs=w.actualMs;
+      await saveWork();return {id,reported:true};
+    },
+    async estimate(id,value,reason,sessionID,signal) {
+      this.assertMutable(id,sessionID);positive(value,undefined,10_000_000);textOf(reason,"estimate reason",2000);
+      const before=await bd.get(id,signal), tree=await inspectTree(bd,before,signal);
+      this.assertMutable(id,sessionID);
+      const review=tree.branches.has(id)&&!tree.unfinishedBranches.has(id);
+      checkpoint();recordEstimate(id,nativeEstimate(before),"observed");
+      await bd.update(id,{estimate:value},signal);
+      recordEstimate(id,value,review?"review":"agent",reason);
+      if(review){const w=workFor(id);w.reviewEstimate=value;w.reviewBaselineMs=w.actualMs;viewAt=-Infinity;}
+      await saveWork();viewAt=-Infinity;
+      await bd.comment(id,"[beads-agent estimate] "+(nativeEstimate(before)??"unset")+" -> "+value+" min"+(review?" (remaining parent review)":" (total task effort)")+"\n"+reason,signal);
+      return {id,estimatedMinutes:value,review};
+    },
     questions(id) { return structuredClone(questions.filter(q=>!id||q.task===id)); },
     async dashboard(sessionID,signal) {
+      checkpoint();
       const before=snapshot();
+      let progress=null,progressError=null;
+      if(before.epicID) {
+        try {
+          if(lastView?.epic.id!==before.epicID||clock()-viewAt>=pollIntervalMs) {
+            const view=await inspectEpic(bd,before.epicID,signal);
+            if(state?.epicID===before.epicID) observe(view);
+          }
+          if(lastView?.epic.id===before.epicID) progress=progressOf(lastView);
+        } catch(e){progressError=String(e.message??e).slice(0,400);log.error?.("[Beads] Progress: "+progressError);}
+      }
       let currentTask=null, detailError=null;
       if(before.current) {
         try {currentTask=brief(await bd.get(before.current,signal));}
@@ -622,11 +836,11 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       }
       const run=snapshot();
       if(before.current!==run.current || before.epicID!==run.epicID || before.sessionID!==run.sessionID) {
-        currentTask=null;detailError=null;
+        currentTask=null;detailError=null;progress=null;
       }
       const pending=questions.filter(q=>unresolved(q)&&q.epic===run.epicID);
       // The board is per worktree. Only the owning session can operate this run.
-      return {...run,ownsRun:run.sessionID===sessionID,currentTask,detailError,
+      return {...run,ownsRun:run.sessionID===sessionID,currentTask,detailError,progress,progressError,
         pendingQuestions:pending.length,questions:pending.slice(0,100).map(q=>({
           id:q.id,task:q.task,kind:q.kind,question:q.question,phase:q.phase,status:q.status,
         }))};
@@ -653,7 +867,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         await bd.setWaiting(id,status,issue.assignee,signal);
         const checked=await bd.get(id,signal);
         if(checked.status!==status||checked.assignee||!label(checked)) throw Error("Beads did not release waiting task");
-        q.phase="pending";await saveQuestions();
+        q.phase="pending";if(working?.id===id)endWork();await saveQuestions();
         trace("question_posted",{task:id,question:q.id,kind});
         return {id,status:"waiting_for_user",question_id:q.id,reply:instruction,next:"Return from this turn now; autopilot will select another task."};
       });
@@ -707,7 +921,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       if (armed()) await pause("Event stream ended: " + String(error.message ?? error).slice(0,200), "paused", false);
       disposed = true; clearInterval(monitorTimer); invalidate();
     },
-    dispose() { disposed = true; clearInterval(monitorTimer); invalidate(); },
+    dispose() { endWork();disposed = true; clearInterval(monitorTimer); invalidate(); },
   };
 }
 
@@ -772,13 +986,14 @@ export default {
       maxTurns:positive(ctx.options?.maxTurns, 100, 10000),
       maxAttempts:positive(ctx.options?.maxAttempts, 3, 100),
       waitTimeoutMs:positive(ctx.options?.waitTimeoutMs, 3_600_000, 86_400_000),
-      pollIntervalMs:positive(ctx.options?.pollIntervalMs,15_000,3_600_000), notify, verifyNoGoal });
+      pollIntervalMs:positive(ctx.options?.pollIntervalMs,15_000,3_600_000),
+      reportIntervalMs:positive(ctx.options?.reportIntervalMs,1_200_000,86_400_000), notify, verifyNoGoal });
     status = () => ({...pilot.snapshot(), initialized:bd.initialized(), goalTools:goalMode});
     await pilot.init();
     readDashboard=async sessionID=>{
       const info=await ctx.session.get({sessionID});
       if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
-      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,pluginVersion:"0.5.0"};
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,pluginVersion:"0.6.0"};
     };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
@@ -823,6 +1038,7 @@ export default {
       }});
     });
     await ctx.tool.transform(editor => {
+      const estimateMinutes={type:"integer",minimum:1,maximum:10_000_000};
       const tools = [
         definition("beads_init", "Explicitly initialize Beads in the current Git repository when the user requests task tracking. Does not overwrite an existing workspace or install Git hooks.", {}, [],
           (_, c) => initializeForSession(c.sessionID, c.signal)),
@@ -844,23 +1060,29 @@ export default {
         definition("beads_ready", "List ready unassigned tasks in an epic (compact summary).", {epic_id:string}, ["epic_id"],
           async ({epic_id}, c) => (await inspectEpic(bd, idOf(epic_id), c.signal)).ready.slice(0,20).map(brief)),
         definition("beads_progress", "Get compact status counts for an epic.", {epic_id:string}, ["epic_id"],
-          async ({epic_id}, c) => {const v = await inspectEpic(bd,idOf(epic_id),c.signal); return {epic:brief(v.epic),total:v.items.size,pending:v.pending.length,ready:v.ready.length};}),
+          async ({epic_id}, c) => {const {rows,...p}=await pilot.progress(idOf(epic_id),c.signal);return {...p,total:p.totalItems};}),
         definition("beads_claim", "Atomically claim a task by ID.", {id:string}, ["id"],
           ({id},c) => pilot.claim(id,c.sessionID,c.signal)),
         definition("beads_close", "Close a verified task by ID, recording the result.", {id:string,reason:string}, ["id","reason"],
-          async ({id,reason},c) => {await bd.close(pilot.assertMutable(id,c.sessionID),reason,c.signal);return {id,status:"closed"};}),
+          ({id,reason},c) => pilot.closeTask(id,reason,c.sessionID,c.signal)),
         definition("beads_block", "Block a task by ID and append the blocker to notes.", {id:string,reason:string}, ["id","reason"],
-          async ({id,reason},c) => {await bd.block(pilot.assertMutable(id,c.sessionID),reason,c.signal);return {id,status:"blocked"};}),
+          ({id,reason},c) => pilot.blockTask(id,reason,c.sessionID,c.signal)),
         definition("beads_note", "Append a note without rewriting issue fields.", {id:string,note:string}, ["id","note"],
           async ({id,note},c) => {await bd.note(pilot.assertMutable(id,c.sessionID),note,c.signal);return {id,noted:true};}),
         definition("beads_create_epic", "Create a new epic during explicit planning, before autopilot starts.", {title:string,description:string}, ["title","description"],
           ({title,description},c) => {pilot.assertPlanning(c.sessionID,null);return bd.create(title,description,"epic",null,c.signal);}),
-        definition("beads_add", "Create one child task under an epic. Include acceptance criteria in description.", {epic_id:string,title:string,description:string}, ["epic_id","title","description"],
-          async ({epic_id,title,description},c) => {
+        definition("beads_add", "Create one child task under an epic. Include acceptance criteria in description.", {epic_id:string,title:string,description:string,estimated_minutes:estimateMinutes}, ["epic_id","title","description"],
+          async ({epic_id,title,description,estimated_minutes},c) => {
             pilot.assertPlanning(c.sessionID,idOf(epic_id));
             if (typeOf(await bd.get(epic_id,c.signal)) !== "epic") throw new Error("Parent must be an epic");
-            return bd.create(title,description,"task",epic_id,c.signal);
+            return bd.create(title,description,"task",epic_id,c.signal,estimated_minutes);
           }),
+        definition("beads_add_subtask","Create a nested task under the current task; provide acceptance criteria and an initial effort estimate in minutes. After decomposition return from the turn.",{parent_id:string,title:string,description:string,estimated_minutes:estimateMinutes},["parent_id","title","description"],
+          ({parent_id,title,description,estimated_minutes},c)=>pilot.addSubtask(parent_id,title,description,estimated_minutes,c.sessionID,c.signal)),
+        definition("beads_report","Post a concise native Beads milestone comment: concrete completed work and verification evidence, plus next step.",{id:string,summary:string,next:string},["id","summary"],
+          ({id,summary,next},c)=>pilot.progressReport(id,summary,next,c.sessionID,c.signal)),
+        definition("beads_estimate","Set/revise total task effort in minutes (including elapsed time); for a parent whose children are closed estimate remaining review effort. Explain why. Does not change due date.",{id:string,minutes:estimateMinutes,reason:string},["id","minutes","reason"],
+          ({id,minutes,reason},c)=>pilot.estimate(id,minutes,reason,c.sessionID,c.signal)),
         definition("beads_depend", "In planning only, make one task depend on a blocking task.", {id:string,blocker_id:string}, ["id","blocker_id"],
           async ({id,blocker_id},c) => {pilot.assertPlanning(c.sessionID,null);await bd.depend(id,blocker_id,c.signal);return {id,blocker_id};}),
         definition("beads_ask_user", "Post a question or explicit permission request on the current task, release it and return from the turn. Never use comments to grant yourself permission.", {id:string,kind:{type:"string",enum:["question","permission"]},question:string}, ["id","kind","question"],
@@ -881,7 +1103,11 @@ export default {
       for (const tool of tools) editor.add(tool);
     });
     // Filter the actual request's tool snapshot, not the global registry.
-    await ctx.session.hook("context", event => filterGoalTools(event, pilot.snapshot(), goalMode, goalIDs, bd.initialized()));
+    await ctx.session.hook("context", event => {
+      filterGoalTools(event,pilot.snapshot(),goalMode,goalIDs,bd.initialized());
+      const hint=pilot.reminder(event.sessionID);
+      if(hint) event.system.push({type:"text",text:hint});
+    });
     // Normal user messages pause the run. Synthetic continuation messages bypass this hook.
     await ctx.session.hook("prompt", event =>
       pilot.manualPrompt(event.sessionID).catch(error => console.error("[Beads] " + error.message)));

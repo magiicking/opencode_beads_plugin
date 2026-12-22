@@ -174,7 +174,10 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_start(epic_id, current?)` (start autopilot on explicit user request;
   checks permission action `beads_start` for the epic ID)
 - `beads_create_epic(title, description)`
-- `beads_add(epic_id, title, description)`
+- `beads_add(epic_id, title, description, estimated_minutes?)`
+- `beads_add_subtask(parent_id, title, description, estimated_minutes?)`
+- `beads_report(id, summary, next?)` (native milestone comment)
+- `beads_estimate(id, minutes, reason)` (native effort estimate and history, never deadline)
 - `beads_depend(id, blocker_id)` (planning only)
 - `beads_status()` (read-only, actual phase, stage, current task, pause reason and options)
 - `beads_get(id)`
@@ -193,8 +196,8 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_prime()` (optional workflow context)
 
 While a run is active, status-changing native tools can modify only its current
-task in the owning session; newly created tasks must be direct children of the
-active epic. Existing shell/other MCP tools are not sandboxed by this plugin.
+task in the owning session; new work can be created directly under the active epic
+with beads_add, or under the current task with beads_add_subtask. Existing shell/other MCP tools are not sandboxed by this plugin.
 
 The default OpenCode permission policy allows `beads_start`, so the agent can
 start a run when explicitly asked. To require confirmation or block model
@@ -213,8 +216,9 @@ initiation, add a permission rule for action `beads_start`
 - Selection checks both blocker-aware `bd ready` and the epic child tree,
   excludes unsafe/unsupported task types and tasks already assigned to another
   actor, then sorts by priority, creation time, and ID. Nested epics are
-  traversed; tasks should be leaves (arbitrary task-as-parent nesting is not
-  supported). Epic containers are not auto-claimed or closed.
+  and tasks are traversed at any depth (100-level safety limit). Parents become
+  executable only when all descendants are closed. Epic containers are never
+  auto-claimed or closed. See the hierarchy and forecasting section below.
 - The default limits are 100 automatic turns per run, 3 automatic turns per
   task without closing it, 30 seconds per Beads command, and one hour waiting
   for the active OpenCode execution to become idle. These are bounded
@@ -228,7 +232,7 @@ initiation, add a permission rule for action `beads_start`
   timeout, and `windowsHide: true`, never through an interpolated shell.
 - Linux and Windows are intended targets. The end-to-end smoke test passed on
   Windows with OpenCode 2.4.0 and 2.5.0 and Beads 1.4.1 before v0.3.0.
-  The v0.5.0 changes have unit/subprocess and mocked GUI host coverage and were checked against
+  The v0.6.0 changes have unit/subprocess and mocked GUI host coverage and were checked against
   the v2.5.0 source; repeat the live smoke test for this release.
 - Not implemented: watchdog for a model stuck during a single generation or
   tool call, forced test-command gates before closing, parallel workers, or
@@ -238,11 +242,75 @@ initiation, add a permission rule for action `beads_start`
 Advanced V2 package plugin options, if loading via a configured plugin package
 instead of direct file discovery: `bdPath` (absolute executable path),
 `timeoutMs`, `maxTurns`, `maxAttempts`, `waitTimeoutMs` (1–86,400,000 ms; default
-3,600,000), `pollIntervalMs` (default 15,000), `nativeWaitingStatus` (default false), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
+3,600,000), `pollIntervalMs` (default 15,000), `reportIntervalMs` (default 1,200,000; 1–86,400,000), `nativeWaitingStatus` (default false), `goalTools` and `extraGoalTools`. For a directly discovered file defaults
 apply; set options in the code only if needed. `BEADS_DISABLE_COMPACT=1` disables
 the compaction cursor hook.
 
-## OpenCode Desktop 2.5.x (v0.5.0)
+## Hierarchy, reports, effort and forecasts (v0.6.0)
+
+Create a task with its initial estimate in minutes using `beads_add` or
+`beads_add_subtask`; estimates remain optional for existing integrations.
+Decompose only when useful, keep acceptance criteria on each item, and return
+from the current turn after adding children. At the next safe idle boundary
+the autopilot releases the verified parent using a guarded status/assignee
+update, then refreshes Beads and selects the highest-priority ready leaf.
+Once every descendant is closed, the parent can be claimed for final review.
+Closing any parent through beads_close checks every descendant first. A manually
+closed parent with unfinished descendants pauses the run rather than faking
+completion. Nested epic containers still require manual closure; a task above
+an open nested epic cannot close until that epic is closed.
+
+- The tree uses the native `parent` relationship from `bd list --status all
+  --limit 0 --json`, checked against recursive `bd ready --parent`. Blocked,
+  deferred and waiting ancestors are excluded. External edits are observed
+  at the next poll or selection, never by interrupting generation.
+- `beads_report(id, summary, next?)` appends a native `[beads-agent report]`
+  comment. Report concrete milestones and verification evidence, not a copy
+  of the plan. Comments cannot be interpreted as answers to agent questions.
+- `beads_estimate(id, minutes, reason)` writes native `estimated_minutes`
+  and a native estimate-change comment. For a leaf the estimate is **total**
+  effort (including time already spent), not remaining effort. For a parent
+  whose descendants are all closed it is remaining final-review effort.
+  An initial estimate on a parent is a budget, not summed with its children.
+- The plugin records actual attributable wall-clock time in local OpenCode
+  plugin storage: active owned-task execution, including model and tool time.
+  It stops at successful execution boundaries, release, closure, blocking,
+  waiting for user, manual pause or stop. It checkpoints on the monitor;
+  process crashes can lose the last uncheckpointed interval. Time before
+  installation, outside autopilot, during shutdown, or spent by humans is
+  not reconstructed. The journal and observed estimate changes survive
+  restart on the same OpenCode worktree; they are not shared via bd-board.
+  Board edits are sampled, so two edits between observations may appear
+  as one; agent estimate changes also have native comments.
+- On the first normal context boundary the model is reminded to estimate and
+  report if missing; later reminders are eligible after `reportIntervalMs`
+  of attributable work since the last report/reminder. This is a short
+  instruction in the existing context hook, never a new inference call,
+  synthetic report-only turn, streaming interruption or watchdog.
+  Example: `"options":{"reportIntervalMs":600000}` for ten minutes.
+- Desktop shows structural leaf completion, pending parent reviews, per-item
+  history, estimates, time, reports and deadlines. Remaining effort sums
+  only unfinished leaf estimates less actual time plus explicit remaining
+  final-review estimates. Missing or exhausted estimates are unknown, not
+  zero. Actual time sums each individual task exactly once. ETA is a
+  conditional single-worker continuous-execution projection; unknown
+  estimates, explicit blockers, paused runs or invalid parents suppress the
+  full estimate. Known-work-only projection is displayed separately and
+  excludes unknown/waiting work; dependency and external-resource delays
+  cannot be predicted. The native `due_at` deadline is never written by ETA.
+- `beads_progress` returns compact aggregate counts/time/forecast, not the
+  full tree. Desktop includes up to 200 rows and the last ten estimate
+  observations per row; the ledger retains the full history.
+
+Compatibility: Beads v1.4.1 CLI supports native parent, estimate, due date,
+comments and guarded updates; bd-board exposes the same parent/estimate/due
+date and comments. Actual time and forecasts are plugin-specific, visible
+in Desktop, not new board columns. OpenCode V2 context hook runs immediately
+before dispatch. The live smoke test includes the real nested CLI workflow;
+run `npm run test:opencode` with OpenCode 2.5.0 and Beads on PATH. The
+v0.6.0 unit/mocked GUI suite is not a real Desktop or bd-board process test.
+
+## OpenCode Desktop 2.5.x (v0.6.0)
 
 This release targets the Electron GUI SDK at the upstream OpenCode **v2.5.0**
 tag. The server and TUI entries are unchanged in purpose. The package now

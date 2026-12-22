@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { makeBd } from "./beads-autopilot.js";
+import { makeBd, inspectEpic, assertDescendantsClosed } from "./beads-autopilot.js";
 
 const root = await mkdtemp(join(process.env.OPENCODE_SMOKE_TMP ?? tmpdir(), "beads-live-"));
 const directory = join(root, "project");
@@ -33,7 +33,7 @@ const model = createServer(async (req, res) => {
       const task = tasks[closed.length];
       assert.ok(task);
       assert.ok(serializedLast.includes("execute task " + task.id + "."));
-      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 20);
+      assert.equal(body.tools.filter(tool => tool.function?.name.startsWith("beads_")).length, 23);
       delta = { tool_calls: [{ index: 0, id: "call_" + task.id, type: "function",
         function: { name: "beads_close", arguments: JSON.stringify({ id: task.id, reason: "Smoke test" }) } }] };
       finish = "tool_calls";
@@ -125,7 +125,7 @@ try {
   };
   await command("beads-status");
   assert.equal((await dashboard()).phase,"inactive");
-  assert.equal((await dashboard()).pluginVersion,"0.5.0");
+  assert.equal((await dashboard()).pluginVersion,"0.6.0");
   const enabled = await api("/api/plugin?location[directory]=" + encodeURIComponent(directory));
   assert.ok(enabled.data.some(item => item.id === "beads.autopilot"), JSON.stringify(enabled));
   assert.equal((await status()).initialized, false);
@@ -134,10 +134,20 @@ try {
   await command("beads-init");
   assert.equal((await status()).initialized, true);
 
-  const epic = await bd.create("Smoke epic", "Verify two consecutive tasks", "epic");
+  const epic = await bd.create("Smoke epic", "Verify nested tasks and parent review", "epic");
   epicID = epic.id;
-  tasks.push(await bd.create("First", "Smoke test", "task", epic.id));
-  tasks.push(await bd.create("Second", "Smoke test", "task", epic.id));
+  const parent=await bd.create("Parent", "Smoke test", "task", epic.id,undefined,30);
+  const leaf=await bd.create("Nested leaf", "Smoke test", "task", parent.id,undefined,10);
+  const second=await bd.create("Second", "Smoke test", "task", epic.id,undefined,20);
+  tasks.push(leaf,parent,second);
+  await bd.update(leaf.id,{priority:0,estimate:15});
+  await bd.update(parent.id,{priority:1});
+  await bd.update(second.id,{priority:2});
+  assert.equal((await bd.get(leaf.id)).estimated_minutes,15);
+  assert.deepEqual((await inspectEpic(bd,epic.id)).ready.map(x=>x.id),[leaf.id,second.id]);
+  await assert.rejects(assertDescendantsClosed(bd,parent.id),/unfinished descendants/);
+  const report=await bd.comment(leaf.id,"[beads-agent report] Smoke report");
+  assert.ok((await bd.comments(leaf.id)).some(c=>String(c.id)===String(report.id)));
   // Real CLI compatibility for comments, labels, guarded assignment/state changes.
   const probe=await bd.create("Waiting protocol probe","Not part of autopilot epic","task");
   await bd.claim(probe.id);
@@ -156,8 +166,12 @@ try {
   assert.equal((await bd.get(epic.id)).status, "open");
   await command("beads-status");
   assert.equal((await status()).phase, "completed");
-  assert.equal((await dashboard()).phase,"completed");
-  console.log("OpenCode: plugin loaded, Beads initialized twice, model started autopilot via beads_start, two tasks closed in one session, epic left open.");
+  const finalDashboard=await dashboard();
+  assert.equal(finalDashboard.phase,"completed");
+  assert.equal(finalDashboard.progress.closedLeaves,2);
+  assert.equal(finalDashboard.progress.totalLeaves,2);
+  assert.equal(finalDashboard.progress.pendingReviews,0);
+  console.log("OpenCode: plugin loaded, Beads initialized twice, model started autopilot via beads_start, nested leaf, parent review and sibling closed in one session, epic left open.");
 } catch (error) {
   console.error(logs.replace(/server password \S+/g, "server password [redacted]")
     .split("\n").filter(line => !line.includes("watcher ")).slice(-30).join("\n"));

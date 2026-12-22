@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import plugin, { createAutopilot, inspectEpic, makeBd, filterGoalTools, goalToolIDs } from "./beads-autopilot.js";
+import plugin, { createAutopilot, inspectEpic, makeBd, assertDescendantsClosed, filterGoalTools, goalToolIDs } from "./beads-autopilot.js";
 import { mkdtemp, mkdir, rm, writeFile, readFile, chmod, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 const epic = id => ({id,issue_type:"epic",status:"open",title:id});
 const task = (id, status="open", extra={}) => ({id,issue_type:"task",status,title:id,priority:2,...extra});
 const E = "proj-epic", A = "proj-a", B = "proj-b", S = "ses-main", N = "proj-nested";
-function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,stored=null,items=[task(A),task(B)],ready=null,nested={}}={}) {
+function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,stored=null,items=[task(A),task(B)],ready=null,nested={},clock,reportIntervalMs}={}) {
   const map = new Map([[E,epic(E)],...[...items,...Object.values(nested).flat()].map(x=>[x.id,x])]);
   const children = new Map([[E,items.map(x=>x.id)],...Object.entries(nested).map(([id,list])=>[id,list.map(x=>x.id)])]);
   const sent=[], claims=[], errors=[];
@@ -24,6 +24,10 @@ function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,
     async waitingStatus(){return "blocked";},
     async setWaiting(id,status,assignee){const i=map.get(id);assert.equal(i.assignee,assignee);i.status=status;i.assignee="";i.labels=["waiting-for-user"];},
     async resolveWaiting(id,status,approved){const i=map.get(id);assert.equal(i.status,status);assert.equal(i.assignee,"");i.status=approved?"open":"blocked";i.labels=[];},
+    async releaseParent(id,assignee){const i=map.get(id);assert.equal(i.status,"in_progress");assert.equal(i.assignee,assignee);i.status="open";i.assignee="";return {...i};},
+    async close(id){map.get(id).status="closed";},
+    async update(id,fields){const i=map.get(id);if(fields.estimate!==undefined)i.estimated_minutes=fields.estimate;return {...i};},
+    async create(title,description,type,parent,signal,estimate){const id=parent+"."+((children.get(parent)||[]).length+1);const i=task(id,"open",{title,description,issue_type:type,parent,estimated_minutes:estimate});map.set(id,i);if(!children.has(parent))children.set(parent,[]);children.get(parent).push(id);return {...i};},
     async claim(id) {const i=map.get(id);if (i.status!=="open"||i.assignee) throw Error("claim refused");claims.push(id);i.status="in_progress";i.assignee="agent";},
   };
   const storage = {async get(k){return k.startsWith("run:")?saved:data.get(k)},async set(k,v){if(k.startsWith("run:"))saved=structuredClone(v);else data.set(k,structuredClone(v))}};
@@ -34,7 +38,7 @@ function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,
       if(msg.resume!==false) p.onEvent({type:"session.inbox.delivered",id:"del-"+id,data:{sessionID:msg.sessionID,inboxID:id}});
       return {id};},
   };
-  const p = createAutopilot({bd,storage,session,directory:process.cwd(),maxAttempts,maxTurns,waitTimeoutMs,verifyNoGoal,log:{error:e=>errors.push(e)}});
+  const p = createAutopilot({bd,storage,session,directory:process.cwd(),maxAttempts,maxTurns,waitTimeoutMs,verifyNoGoal,clock,reportIntervalMs,log:{error:e=>errors.push(e)}});
   let seq=0;
   const done = (id=S,eventID="evt-"+(++seq)) => p.onEvent({type:"session.execution.succeeded",id:eventID,data:{sessionID:id}});
   return {p,bd,storage,session,sent,claims,map,done,errors,saved:()=>saved,run:()=>sent.filter(x=>x.resume!==false)};
@@ -177,7 +181,7 @@ test("V2 plugin registers commands/tools and status without model generation", a
     const dispose=await plugin.setup(ctx);
     try {
       assert.deepEqual([...commands.keys()],["beads-init","beads-start","beads-pause","beads-resume","beads-stop","beads-status"]);
-      assert.equal(tools.size,20);
+      assert.equal(tools.size,23);
       assert.equal(tools.get("beads_get").options.codemode,false);
       assert.equal(tools.get("beads_start").options.codemode,false);
       assert.deepEqual(tools.get("beads_start").input.required,["epic_id"]);
@@ -413,7 +417,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
       const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
-      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.5.0");
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.6.0");
       await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
       await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();
@@ -567,4 +571,88 @@ test("dashboard drops stale current task detail when task switches during query"
     f.map.get(A).status="closed";f.done();await until(()=>f.p.snapshot().current===B);
     release();const d=await request;assert.equal(d.current,B);assert.equal(d.currentTask,null);
   }finally{release?.();f.p.dispose()}
+});
+
+test("arbitrary explicit parent tree, leaf priority and parent closure gate",async()=>{
+  const C="child", D="grandchild", f=fixture({items:[task(A,"open",{priority:0}),task(B,"open",{priority:3})],
+    nested:{[A]:[task(C,"open",{priority:0})],[C]:[task(D,"open",{priority:1})]}});
+  try {
+    // Production path: parent comes from list JSON, even without dotted IDs.
+    const relation=new Map([[A,E],[B,E],[C,A],[D,C]]);
+    f.bd.all=async()=>[...f.map.values()].map(i=>({...i,parent:relation.get(i.id)}));
+    const tree=await inspectEpic(f.bd,E);
+    assert.deepEqual(tree.ready.map(i=>i.id),[D,B]);assert.equal(tree.depths.get(D),3);
+    await assert.rejects(assertDescendantsClosed(f.bd,A),/unfinished descendants/);
+    f.map.get(D).status="closed";
+    assert.deepEqual((await inspectEpic(f.bd,E)).ready.map(i=>i.id),[C,B]);
+    f.map.get(C).status="closed";
+    await assertDescendantsClosed(f.bd,A);
+    assert.deepEqual((await inspectEpic(f.bd,E)).ready.map(i=>i.id),[A,B]);
+    f.map.get(A).status="blocked";f.map.get(D).status="open";f.map.get(C).status="open";
+    assert.deepEqual((await inspectEpic(f.bd,E)).ready.map(i=>i.id),[B]);
+  }finally{f.p.dispose()}
+});
+test("decomposition releases current parent only on safe boundary, executes child first then reviews parent",async()=>{
+  const f=fixture({items:[task(A)]});try{
+    await start(f);
+    const child=await f.p.addSubtask(A,"Test","Acceptance",10,S);
+    assert.equal(f.map.get(A).status,"in_progress");assert.equal(f.run().length,1);
+    await assert.rejects(f.p.closeTask(A,"premature",S),/unfinished descendants/);
+    await assert.rejects(f.p.addSubtask(A,"Bad","Other session",10,"other"),/owning session/);
+    f.done();await until(()=>f.run().length===2);
+    assert.equal(f.map.get(A).status,"open");assert.equal(f.p.snapshot().current,child.id);
+    await f.p.closeTask(child.id,"verified",S);f.done();await until(()=>f.run().length===3);
+    assert.equal(f.p.snapshot().current,A);assert.match(f.run()[2].text,/verify the parent/);
+    await f.p.closeTask(A,"verified",S);f.done();await until(()=>f.p.snapshot().phase==="completed");
+    assert.deepEqual(f.claims,[A,child.id,A]);
+  }finally{f.p.dispose()}
+});
+test("manual closure with unfinished descendant pauses rather than declares completion",async()=>{
+  const f=fixture({items:[task(A,"closed")],nested:{[A]:[task(B)]}});try{
+    await start(f);assert.equal(f.p.snapshot().phase,"paused");assert.match(f.p.snapshot().reason,/Closed parent/);assert.equal(f.claims.length,0);
+  }finally{f.p.dispose()}
+});
+test("native estimate/report, observed board edit, actual time, safe context reminders, pause and restart",async()=>{
+  let t=1_800_000_000_000;const f=fixture({clock:()=>t,reportIntervalMs:60000,items:[task(A,"open",{due_at:"2027-01-01T00:00:00Z"})]});
+  try {
+    await start(f);
+    assert.match(f.p.reminder(S),/initial/);assert.equal(f.p.reminder(S),null);
+    await f.p.estimate(A,10,"Initial",S);
+    await f.p.progressReport(A,"Read code","Write test",S);
+    t+=60000;await f.p.poll();
+    assert.match(f.p.reminder(S),/safe boundary/);assert.equal(f.p.reminder(S),null);assert.equal(f.run().length,1);
+    let p=(await f.p.dashboard(S)).progress;
+    assert.equal(p.actualMinutes,1);assert.equal(p.remainingKnownMinutes,9);assert.equal(p.etaAt,new Date(t+9*60000).toISOString());
+    assert.equal(p.rows[0].dueAt,"2027-01-01T00:00:00Z");
+    f.map.get(A).estimated_minutes=15;await f.p.poll();p=(await f.p.dashboard(S)).progress;
+    assert.deepEqual(p.rows[0].estimateHistory.map(v=>v.minutes),[10,15]);assert.equal(p.rows[0].lastReport,"Read code\nNext: Write test");
+    assert.equal((await f.bd.comments(A)).length,2);assert.match((await f.bd.comments(A))[0].text,/beads-agent estimate/);
+    await f.p.commandPause(S);t+=10*60000;await f.p.poll();
+    p=(await f.p.dashboard(S)).progress;assert.equal(p.actualMinutes,1);assert.equal(p.etaAt,null);
+    const restored=createAutopilot({bd:f.bd,storage:f.storage,session:f.session,directory:process.cwd(),clock:()=>t,log:{}});
+    await restored.init();try{assert.equal((await restored.dashboard(S)).progress.actualMinutes,1);assert.equal(restored.snapshot().phase,"paused");}finally{restored.dispose();}
+  }finally{f.p.dispose()}
+});
+test("waiting for user excludes waiting time and reports cannot answer the question",async()=>{
+  let t=1_800_000_000_000;const f=fixture({clock:()=>t,items:[task(A)]});try{
+    await start(f);t+=120000;
+    await f.p.ask(A,S,"question","Which?",undefined);f.done();
+    await until(()=>f.p.snapshot().phase==="waiting_for_user");
+    await f.bd.comment(A,"[beads-agent report] not a user reply");t+=600000;await f.p.poll();
+    assert.equal(f.p.snapshot().phase,"waiting_for_user");
+    assert.equal((await f.p.dashboard(S)).progress.actualMinutes,2);
+    await f.bd.comment(A,"Use A");await f.p.poll();await until(()=>f.run().length===2);
+    t+=60000;await f.p.poll();
+    assert.equal((await f.p.dashboard(S)).progress.actualMinutes,3);
+  }finally{f.p.dispose()}
+});
+test("parent budgets never double count, explicit final review estimate enables full ETA",async()=>{
+  let t=1_800_000_000_000;
+  const f=fixture({clock:()=>t,items:[task(A,"open",{estimated_minutes:100})],nested:{[A]:[task(B,"open",{estimated_minutes:20})]}});try{
+    await start(f);let p=(await f.p.dashboard(S)).progress;
+    assert.equal(p.totalLeaves,1);assert.equal(p.remainingKnownMinutes,20);assert.equal(p.unknownEstimates,1);assert.equal(p.etaAt,null);
+    await f.p.closeTask(B,"verified",S);f.done();await until(()=>f.run().length===2);
+    await f.p.estimate(A,5,"Final review",S);p=(await f.p.dashboard(S)).progress;
+    assert.equal(p.closedLeaves,1);assert.equal(p.pendingReviews,1);assert.equal(p.remainingKnownMinutes,5);assert.equal(p.etaAt,new Date(t+300000).toISOString());
+  }finally{f.p.dispose()}
 });

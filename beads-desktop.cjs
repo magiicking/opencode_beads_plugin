@@ -23,6 +23,8 @@ const commands = [
 ];
 const armed = phase => ["starting","running","waiting_for_user","waiting_for_tasks"].includes(phase);
 const errorText = err => String(err?.message ?? err).slice(0,1000);
+const duration = value => value==null?"—":value<60?value+" min":Math.floor(value/60)+"h "+Math.round(value%60)+"m";
+const date = value => value?new Date(value).toLocaleString():"—";
 const format = text => {try{return JSON.stringify(JSON.parse(text),null,2)}catch{return String(text)}};
 const sameDirectory=(a,b)=>{
   if(a===b)return true;
@@ -194,13 +196,32 @@ module.exports = Plugin.define({
             element("p",data.reason??"","beads-muted")));
           if(data.currentTask||data.current)nodes.push(card("Current task",element("p",data.currentTask?.title??data.current),
             element("p",data.current+(data.currentTask?.priority!=null?" · P"+data.currentTask.priority:"")+" · "+(data.currentTask?.status??"unknown"),"beads-muted")));
+          if(data.progress){
+            const p=data.progress;
+            const progress=element("progress");progress.max=Math.max(1,p.totalLeaves);progress.value=p.closedLeaves;
+            nodes.push(card("Epic progress",element("p",p.closedLeaves+" / "+p.totalLeaves+" leaf tasks closed · "+p.pendingReviews+" parent reviews pending"),progress,
+              element("p","Actual: "+duration(p.actualMinutes)+" · known remaining: "+duration(p.remainingKnownMinutes)),
+              element("p","ETA: "+date(p.etaAt)),element("p","Deadline: "+date(p.dueAt),"beads-muted"),
+              element("p",p.unknownEstimates+" unknown/exhausted estimates · "+p.blocked+" blocked/unavailable","beads-muted"),
+              ...(!p.etaAt&&p.conditionalEtaAt?[element("p","Known work only (continuous execution): "+date(p.conditionalEtaAt),"beads-muted")]:[]),
+              ...((p.invalidClosedParents??[]).length?[element("p","Invalid closed parents: "+p.invalidClosedParents.join(", "),"beads-error")]:[])));
+            const rows=p.rows.map(r=>{
+              const label=(r.id===data.current?"● ":"")+"· ".repeat(Math.max(0,Math.min(15,r.depth-1)))+r.title+" ("+r.id+")";
+              const history=(r.estimateHistory??[]).map(h=>date(h.at)+" · "+duration(h.minutes)+" · "+h.source+(h.reason?" — "+h.reason:""));
+              return card(label,element("p",r.status+(r.branch?" · parent":"")+" · estimate: "+duration(r.estimatedMinutes)+" · actual: "+duration(r.actualMinutes),"beads-muted"),
+                element("p","Remaining: "+duration(r.remainingMinutes)+" · ETA: "+date(r.etaAt)+" · deadline: "+date(r.dueAt),"beads-muted"),
+                ...(r.lastReport?[element("p","Last report: "+date(r.lastReportAt),"beads-muted"),element("p",r.lastReport)]:[]),
+                ...(history.length?[element("p","Estimate history","beads-muted"),element("pre",history.join("\n"))]:[]));
+            });
+            nodes.push(card("Task hierarchy ("+p.totalItems+")",...rows,...(p.totalItems>rows.length?[element("p","Showing first "+rows.length+" items.","beads-muted")]:[])));
+          }
           const qs=data.questions.map(q=>card(q.task+" · "+q.kind,element("p",q.question),
             element("p",q.phase+" · "+q.id,"beads-muted"),
             element("pre",q.kind==="permission"?"@agent approve "+q.id+"\n@agent deny "+q.id:"@agent reply "+q.id+" <answer>")));
           nodes.push(card("Waiting for user ("+data.pendingQuestions+")",...(qs.length?qs:[element("p","No pending questions.","beads-muted")])));
           nodes.push(card("Diagnostics",element("p","Stage: "+(data.stage??"—")),element("p","Last monitor: "+(data.lastPoll??"—")),
             element("p","Monitor interval: "+data.pollIntervalMs+" ms · v"+data.pluginVersion,"beads-muted"),
-            ...(data.monitorError||data.detailError?[element("p",[data.monitorError,data.detailError].filter(Boolean).join("\n"),"beads-error")]:[])));
+            ...(data.monitorError||data.detailError||data.progressError?[element("p",[data.monitorError,data.detailError,data.progressError].filter(Boolean).join("\n"),"beads-error")]:[])));
         }
         if(same&&state.error&&data)nodes.push(element("p",state.error,"beads-error"));
         if(same&&state.result)nodes.push(card("Last command result",element("pre",state.result)));

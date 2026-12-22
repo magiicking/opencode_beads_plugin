@@ -13,7 +13,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 const base={phase:"running",sessionID:"session-a",epicID:"epic",current:"task-a",stage:"awaiting_execution",
   initialized:true,ownsRun:true,currentTask:{title:"Example task",priority:1,status:"in_progress"},
   pendingQuestions:1,questions:[{id:"q1",task:"task-b",kind:"permission",question:"May I migrate?",phase:"pending"}],
-  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.5.0"};
+  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.6.0"};
 function harness({response=async()=>({text:JSON.stringify(base)}),command=async()=>({text:'{"phase":"paused"}'})}={}){
   const contributions=new Map(),calls=[],opened=[],toasts=[],cleanups=[],timers=new Map(),effects=[],listeners=new Map();
   let selected,seq=0,contract;
@@ -105,5 +105,18 @@ test("dashboard mutation buttons are disabled for other owning session",async()=
   const h=harness({response:async()=>({text:JSON.stringify({...base,ownsRun:false,sessionID:"other"})})});
   try{await flush();const p=h.panel();const controls=p.children[1].children;
     for(const label of ["Start","Pause","Resume","Stop"])assert.equal(controls.find(node=>node.textContent===label).disabled,true);
+  }finally{h.dispose()}
+});
+
+test("desktop renders hierarchy, work time, estimates, ETA separately from due date and report history",async()=>{
+  const h=harness({response:async()=>({text:JSON.stringify({...base,progress:{
+    totalLeaves:3,closedLeaves:1,pendingReviews:1,actualMinutes:30,remainingKnownMinutes:45,
+    unknownEstimates:1,blocked:0,etaAt:null,conditionalEtaAt:"2026-12-22T10:00:00Z",dueAt:"2026-12-25T10:00:00Z",
+    totalItems:1,rows:[{id:"task-a",title:"Nested task",depth:2,estimatedMinutes:60,actualMinutes:15,remainingMinutes:45,status:"open",
+      lastReport:"Tests passed",lastReportAt:"2026-12-22T09:00:00Z",estimateHistory:[{at:"2026-12-22T08:00:00Z",minutes:60,source:"agent",reason:"More tests"}]}]
+  }})})});
+  try{await flush();const p=h.panel(),text=h.textTree(p);
+    for(const pattern of [/1 \/ 3 leaf tasks closed/,/Actual: 30 min/,/known remaining: 45 min/,/ETA: —/,/Deadline:/,/Known work only/,/Nested task/,/Tests passed/,/More tests/])assert.match(text,pattern);
+    assert.ok(h.calls.every(c=>c.kind==="dashboard"));
   }finally{h.dispose()}
 });
