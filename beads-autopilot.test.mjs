@@ -70,6 +70,72 @@ test("same task receives bounded retries and is not reclaimed",async()=>{
     await until(()=>f.p.snapshot().phase==="paused");assert.deepEqual(f.claims,[A]);assert.equal(f.run().length,2);
   }finally{f.p.dispose()}
 });
+const shellJob=(id="shell-1",sessionID=S)=>({kind:"shell",sessionID,shellID:id,command:"private command"});
+const idle=(f,background,sessionID=S)=>f.p.onIdle({sessionID,background});
+test("native shell wait retains current task, does not kick model or spend retries, then continues on completion",async()=>{
+  const f=fixture({maxAttempts:1});try{
+    await start(f);
+    idle(f,[shellJob()]);f.done(S,"yield");
+    await sleep(20);await f.p.poll();await f.p.dispatch();
+    assert.equal(f.run().length,1);assert.equal(f.p.snapshot().phase,"running");
+    assert.equal(f.p.snapshot().stage,"waiting_for_background");
+    assert.deepEqual(f.p.snapshot().backgroundJobs,[{kind:"shell"}]);
+    assert.equal(f.p.snapshot().attempts,0);assert.equal(f.p.snapshot().turns,1);
+    assert.deepEqual(f.claims,[A]);assert.equal(f.map.get(A).status,"in_progress");
+    assert.equal(f.p.assertMutable(A,S),A);
+    // A native notification runs in the same session, not a plugin synthetic turn.
+    f.p.onEvent({type:"session.execution.started",data:{sessionID:S}});
+    f.map.get(A).status="closed";idle(f,[]);
+    await sleep(20);assert.equal(f.run().length,1);
+    f.done(S,"notification");f.done(S,"notification");
+    await until(()=>f.run().length===2);assert.deepEqual(f.claims,[A,B]);
+    assert.equal(f.p.snapshot().waitingForBackground,false);
+  }finally{f.p.dispose()}
+});
+test("initial session.wait is gated by pending background jobs; partial completion stays idle",async()=>{
+  const f=fixture();try{
+    let release,entered=false;
+    f.session.wait=async()=>{if(!entered){entered=true;await new Promise(r=>release=r);}};
+    await f.p.init();await f.p.start(S,E);await until(()=>entered);
+    idle(f,[shellJob(),{kind:"subagent",sessionID:S,childSessionID:"child"}]);
+    f.done();release();await sleep(20);
+    assert.equal(f.run().length,0);assert.equal(f.p.snapshot().turns,0);
+    idle(f,[shellJob()]);f.done();await sleep(20);
+    assert.equal(f.run().length,0);assert.equal(f.p.snapshot().backgroundJobs.length,1);
+    idle(f,[]);await sleep(20);assert.equal(f.run().length,0);
+    f.done();await until(()=>f.run().length===1);assert.deepEqual(f.claims,[A]);
+  }finally{f.p.dispose()}
+});
+test("unrelated idle and descendant-owned background never suspend root continuation",async()=>{
+  const f=fixture();try{
+    await start(f);
+    idle(f,[shellJob("x","other")],"other");
+    idle(f,[shellJob("y","child")]);
+    f.done();await until(()=>f.run().length===2);
+    assert.equal(f.p.snapshot().waitingForBackground,false);
+  }finally{f.p.dispose()}
+});
+test("pause and stop while waiting for background never auto-resume",async()=>{
+  for(const stop of [false,true]){
+    const f=fixture();try{
+      await start(f);idle(f,[shellJob()]);f.done();
+      await f.p.commandPause(S,stop);idle(f,[]);f.done();await f.p.poll();await sleep(20);
+      assert.equal(f.run().length,1);assert.equal(f.p.snapshot().phase,stop?"stopped":"paused");
+      assert.equal(f.p.snapshot().waitingForBackground,false);
+    }finally{f.p.dispose()}
+  }
+});
+test("background wait does not count idle time as agent work",async()=>{
+  let t=1_800_000_000_000;
+  const f=fixture({clock:()=>t});try{
+    await start(f);t+=60_000;idle(f,[shellJob()]);f.done();
+    t+=600_000;await f.p.poll();
+    assert.equal((await f.p.progress(E)).rows.find(r=>r.id===A).actualMinutes,1);
+    f.p.onEvent({type:"session.execution.started",data:{sessionID:S}});
+    t+=60_000;idle(f,[]);f.done();await until(()=>f.run().length===2);
+    assert.equal((await f.p.progress(E)).rows.find(r=>r.id===A).actualMinutes,2);
+  }finally{f.p.dispose()}
+});
 test("blocked task, no ready task, and empty epic do not report completion",async()=>{
   for(const f of [fixture({items:[task(A,"blocked")]}),fixture({items:[]})]){
     try{await start(f);assert.equal(f.p.snapshot().phase,f.map.has(A)?"waiting_for_tasks":"paused");assert.equal(f.run().length,0)}finally{f.p.dispose()}
@@ -188,6 +254,7 @@ test("V2 plugin registers commands/tools and status without model generation", a
       assert.deepEqual(tools.get("beads_close").input.required,["id","reason"]);
       assert.equal(hooks.has("prompt"),true);
       assert.equal(hooks.has("context"),true);
+      assert.equal(hooks.has("experimental.idle"),true);
       assert.equal(toolHooks.has("execute.after"),true);
       const output={sessionID:S,status:"completed",result:{content:[{type:"text",text:"plain output"}]}};
       const outputBefore=structuredClone(output);toolHooks.get("execute.after")(output);assert.deepEqual(output,outputBefore);
@@ -511,7 +578,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
       const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
-      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.0");
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.1");
       await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
       await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();

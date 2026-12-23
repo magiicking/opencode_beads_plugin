@@ -87,7 +87,8 @@ also recognizes it without a restart.
 4. The agent reads the task, works on it, verifies it, and calls `beads_close`
    or `beads_block`. On successful execution completion the plugin reads Beads
    and continues only after its own inbox item is delivered and that execution
-   succeeds, without invoking a second model or rewriting a goal.
+   succeeds, without invoking a second model or rewriting a goal. A turn
+   yielding to native background work is an exception: see below.
 5. The plugin waits for new ready tasks or user replies if nothing is available. Safety limits, errors and manual pauses still stop continuation. After all work items close, the user reviews and
    closes the epic manually.
 
@@ -101,6 +102,28 @@ Commands:
 | `/beads-pause` | Prevent future continuation. Does not abort a running reply. |
 | `/beads-resume` | Resume a paused run in its original session; reset turn/attempt counters. |
 | `/beads-stop` | Stop the run; does not release claims or abort an existing reply. |
+
+### Native background work (v0.7.1)
+
+OpenCode V2.5.0 provides the `experimental.idle` session hook with a
+structured list of background jobs. If the owning session still has shell,
+subagent or other native background work, Beads retains the current claim and
+shows **Waiting for background work** (phase `running`, stage
+`waiting_for_background`). It does not send synthetic nudges, change the
+Beads task status or apply the continuation-attempt limit during the wait.
+A delivered continuation which yielded to background work is credited back
+one task attempt; the global `maxTurns` still counts all actual dispatches.
+OpenCode delivers its own completion notifications and wakes the same session.
+Beads waits until the owning session has no more background jobs and that
+execution succeeds, then rechecks Beads and continues normally. Descendant-
+owned jobs alone do not gate the parent; they wake their own session.
+The normal monitor continues without model calls. Idle waiting time is not
+counted as active task effort; native notification execution is counted.
+Pause/stop, interruptions and failures retain their existing behavior.
+No background timeout or automatic model interruption is added. Detached
+processes that OpenCode does not register as native background jobs are not
+detectable by this mechanism. On older hosts lacking this experimental hook,
+the plugin logs a compatibility warning and retains its previous behavior.
 
 Ordinary user prompts no longer pause auto-continuation (v0.7.0).
 OpenCode retains its normal steer/queue delivery policy; Beads observes admission

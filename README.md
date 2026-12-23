@@ -4,7 +4,7 @@
 > deterministic continuation, epic-scoped task selection, granular tools and
 > start/pause/resume/stop commands, and on-demand project initialization. v0.3.0 adds real task assignment before
 > start returns, visible TUI command notifications, `beads_status`, and
-> request-scoped Goal tool filtering. v0.4.0 adds asynchronous user questions/permissions, persistent comment cursors, 15-second polling, and direct TUI command dialogs. v0.5.0 adds a native Electron Desktop 2.5.x dashboard and visible slash-command results. v0.6.0 adds nested task selection, milestone comments, effort estimates, actual work time and conditional ETA. v0.7.0 keeps autopilot running on ordinary steering, fixes run-dependent system/tool-prefix changes, moves report hints into new tool results and adds opt-in cache diagnostics. Use /beads-dashboard on Desktop.
+> request-scoped Goal tool filtering. v0.4.0 adds asynchronous user questions/permissions, persistent comment cursors, 15-second polling, and direct TUI command dialogs. v0.5.0 adds a native Electron Desktop 2.5.x dashboard and visible slash-command results. v0.6.0 adds nested task selection, milestone comments, effort estimates, actual work time and conditional ETA. v0.7.0 keeps autopilot running on ordinary steering, fixes run-dependent system/tool-prefix changes, moves report hints into new tool results and adds opt-in cache diagnostics. v0.7.1 waits for OpenCode-native background jobs without synthetic nudges or consuming the per-task retry budget. Use /beads-dashboard on Desktop.
 > Install using OpenCode V2:
 >
 > ```bash

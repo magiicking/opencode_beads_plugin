@@ -145,7 +145,7 @@ try {
   };
   await command("beads-status");
   assert.equal((await dashboard()).phase,"inactive");
-  assert.equal((await dashboard()).pluginVersion,"0.7.0");
+  assert.equal((await dashboard()).pluginVersion,"0.7.1");
   const enabled = await api("/api/plugin?location[directory]=" + encodeURIComponent(directory));
   assert.ok(enabled.data.some(item => item.id === "beads.autopilot"), JSON.stringify(enabled));
   assert.equal((await status()).initialized, false);

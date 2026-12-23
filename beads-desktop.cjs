@@ -191,9 +191,12 @@ module.exports = Plugin.define({
           controls.append(button("Pause",()=>void run("beads-pause","",session),busy||!owner||!armed(data.phase)),
             button("Resume",()=>void run("beads-resume","",session),busy||!!state.error||!owner||data.phase!=="paused"),
             button("Stop",()=>void run("beads-stop","",session),busy||!owner||(!armed(data.phase)&&data.phase!=="paused")));
-          nodes.push(card("Autopilot",element("p",data.phase),element("p","Epic: "+(data.epicID??"—")),
+          nodes.push(card("Autopilot",element("p",data.waitingForBackground?"Waiting for background work":data.phase),element("p","Epic: "+(data.epicID??"—")),
             element("p",owner?"This session owns the run":data.sessionID?"Run belongs to another session":"No run in this project","beads-muted"),
-            element("p",data.reason??"","beads-muted")));
+            element("p",data.reason??"","beads-muted"),
+            ...(data.waitingForBackground?[element("p",data.backgroundJobs?.length?
+              data.backgroundJobs.length+" running job(s): "+data.backgroundJobs.map(j=>j.kind).join(", "):
+              "Waiting for notification execution to finish","beads-muted")]:[])));
           if(data.currentTask||data.current)nodes.push(card("Current task",element("p",data.currentTask?.title??data.current),
             element("p",data.current+(data.currentTask?.priority!=null?" · P"+data.currentTask.priority:"")+" · "+(data.currentTask?.status??"unknown"),"beads-muted")));
           if(data.progress){
@@ -240,7 +243,7 @@ module.exports = Plugin.define({
       const t=targetOf(props.session),v=view();
       if(!t||t.key!==v.key||!v.data?.initialized)return;
       const d=v.data;
-      return {label:"Beads · "+d.phase+(d.pendingQuestions?" · "+d.pendingQuestions+" waiting":""),
+      return {label:"Beads · "+(d.waitingForBackground?"waiting for background":d.phase)+(d.pendingQuestions?" · "+d.pendingQuestions+" waiting":""),
         tone:d.phase==="paused"||d.phase==="waiting_for_user"?"warning":d.phase==="completed"?"success":undefined,
         run:()=>open(props.session)};
     }});

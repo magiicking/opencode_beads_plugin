@@ -13,7 +13,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 const base={phase:"running",sessionID:"session-a",epicID:"epic",current:"task-a",stage:"awaiting_execution",
   initialized:true,ownsRun:true,currentTask:{title:"Example task",priority:1,status:"in_progress"},
   pendingQuestions:1,questions:[{id:"q1",task:"task-b",kind:"permission",question:"May I migrate?",phase:"pending"}],
-  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.0",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
+  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.1",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
 function harness({response=async()=>({text:JSON.stringify(base)}),command=async()=>({text:'{"phase":"paused"}'})}={}){
   const contributions=new Map(),calls=[],opened=[],toasts=[],cleanups=[],timers=new Map(),effects=[],listeners=new Map();
   let selected,seq=0,contract;
@@ -118,5 +118,16 @@ test("desktop renders hierarchy, work time, estimates, ETA separately from due d
   try{await flush();const p=h.panel(),text=h.textTree(p);
     for(const pattern of [/1 \/ 3 leaf tasks closed/,/Actual: 30 min/,/known remaining: 45 min/,/ETA: —/,/Deadline:/,/Known work only/,/Nested task/,/Tests passed/,/More tests/])assert.match(text,pattern);
     assert.ok(h.calls.every(c=>c.kind==="dashboard"));
+  }finally{h.dispose()}
+});
+
+test("desktop displays background waiting without marking run paused",async()=>{
+  const h=harness({response:async()=>({text:JSON.stringify({...base,stage:"waiting_for_background",
+    waitingForBackground:true,backgroundJobs:[{kind:"shell"},{kind:"subagent"}]})})});
+  try{await flush();const p=h.panel(),text=h.textTree(p);
+    assert.match(text,/Waiting for background work/);
+    assert.match(text,/2 running job\(s\): shell, subagent/);
+    assert.equal(p.children[1].children.find(node=>node.textContent==="Pause").disabled,false);
+    assert.equal(p.children[1].children.find(node=>node.textContent==="Resume").disabled,true);
   }finally{h.dispose()}
 });

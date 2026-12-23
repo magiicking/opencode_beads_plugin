@@ -460,10 +460,15 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   let state = null, revision = 0, busy = false, disposed = false, pendingDispatch = false, timer = null;
   let saveChain = Promise.resolve();
   let activeAbort = null, awaitingTurn = false, inboxID = null, delivered = false, admissionEvents = null;
+  // OpenCode experimental.idle runs before execution success, and native
+  // background completion notices wake their owning session automatically.
+  // Keep the task assigned; this is neither a manual pause nor a Beads blocker.
+  let backgroundJobs = [], backgroundSettling = false;
+  const backgroundBlocked = () => backgroundJobs.length > 0 || backgroundSettling;
   let lastEventSeq = -1;
   let lastManualPromptAt=null, manualPromptCount=0;
   const eventIDs = new Set();
-  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, reportIntervalMs, lastManualPromptAt, manualPromptCount, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
+  const snapshot = () => ({ ...(state ?? {phase:"inactive"}), waitTimeoutMs, pollIntervalMs, reportIntervalMs, waitingForBackground:backgroundBlocked(), backgroundJobs:backgroundJobs.map(job=>({...job})), ...(backgroundBlocked()?{stage:"waiting_for_background"}:{}), lastManualPromptAt, manualPromptCount, lastPoll, monitorError, lastNotice: lastNotice?.at??null, currentWaiting:!!state?.current&&held(state.current), pendingQuestions:questions.filter(unresolved).length });
   const active = () => ["starting", "running"].includes(state?.phase);
   const trace = (event, extra = {}) => log.info?.("[Beads] " + JSON.stringify({
     event, phase:state?.phase ?? "inactive", stage:state?.stage ?? null,
@@ -492,6 +497,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     revision++;
     pendingDispatch = false;
     awaitingTurn = false; inboxID = null; delivered = false; admissionEvents = null;
+    backgroundJobs = []; backgroundSettling = false;
     if (timer !== null) clearTimeout(timer);
     timer = null;
     activeAbort?.abort();
@@ -526,10 +532,10 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (info.parentID || !samePath(info.location?.directory, directory))
       throw new Error("Autopilot requires a root session in this project directory");
   }
-  async function selectTask(controller, alive, existingView) {
+  async function selectTask(controller, alive, existingView, canSelect = alive) {
       stage("selecting");
       const view = existingView ?? await inspectEpic(bd, state.epicID, controller.signal);
-      if (!alive()) return;
+      if (!canSelect()) return;
       observe(view);
       if(view.invalidClosedParents.size){await pause("Closed parent has unfinished descendants: "+[...view.invalidClosedParents].join(", "));return;}
       if (terminal(view.epic)) {
@@ -558,7 +564,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
         state.current=null;state.currentAssignee=null;state.attempts=0;next=null;
         await save();
         if(!alive())return;
-        return selectTask(controller,alive);
+        return selectTask(controller,alive,undefined,canSelect);
       }
       if (state.current && (!next || (!view.runnable.has(state.current)&&!["blocked","waiting_for_user","deferred"].includes(next.status)))) {
         await pause("Current task was removed from the executable epic scope; review manually.");
@@ -607,7 +613,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   }
   async function dispatch() {
     if (!state || state.phase !== "running" || disposed) return;
-    if (awaitingTurn) return; // A queued/delivered continuation still owns this execution.
+    if (awaitingTurn || backgroundBlocked()) { pendingDispatch = false; return; } // Do not compete with native work.
     if (busy) { pendingDispatch = true; return; }
     pendingDispatch = false;
     busy = true;
@@ -629,15 +635,18 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       }
       if (!alive()) return;
       endWork();
+      const ready = () => alive() && !backgroundBlocked();
+      if (!ready()) return;
       await verifyNoGoal(owner);
-      if (!alive()) return;
+      if (!ready()) return;
       await reconcile(alive,controller.signal);
-      if(!alive()) return;
-      const next = await selectTask(controller, alive);
-      if (!next || !alive()) return;
+      if(!ready()) return;
+      const next = await selectTask(controller, alive, undefined, ready);
+      if (!next || !ready()) return;
       state.turns++; state.attempts++;
       await save();
       if (!alive()) return;
+      if (backgroundBlocked()) { state.turns--; state.attempts--; await save(); return; }
       // Only a short task-ID prompt. No system-prompt rewrite, no new session, no verifier LLM.
       stage("dispatching");
       awaitingTurn = true; inboxID = null; delivered = false; admissionEvents = [];
@@ -668,7 +677,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
   }
   function schedule() {
     // A macrotask, not an awaited API call in the event stream callback.
-    if (disposed || state?.phase !== "running") return;
+    if (disposed || state?.phase !== "running" || backgroundBlocked()) return;
     pendingDispatch = true;
     if (busy || timer !== null) return;
     timer = setTimeout(() => {
@@ -735,6 +744,23 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     // Reconcile persisted answers without starting an additional model.
     await prepareInitial();
   }
+  function onIdle(event) {
+    if (!active() || event.sessionID !== state.sessionID || !Array.isArray(event.background)) return;
+    // Descendant-owned jobs wake the descendant, not this root session.
+    // Avoid persisting shell commands, descriptions, or paths in diagnostics.
+    const jobs=event.background.filter(job=>job.sessionID===event.sessionID)
+      .map(job=>({kind:job.kind}));
+    if (jobs.length) {
+      backgroundJobs=jobs; backgroundSettling=false; pendingDispatch=false;
+      stage("waiting_for_background");
+      trace("background_wait",{jobs:jobs.map(job=>job.kind)});
+    } else if (backgroundBlocked()) {
+      backgroundJobs=[]; backgroundSettling=true;
+      trace("background_drained");
+      // The final notification's model execution must itself succeed before
+      // any next Beads turn. Never enqueue from inside the idle hook.
+    }
+  }
   function onEvent(event) {
     if (!state || event.data?.sessionID !== state.sessionID || !armed()) return;
     if (["session.execution.interrupted", "session.execution.failed", "session.archived", "session.deleted", "session.moved"].includes(event.type)) {
@@ -744,7 +770,8 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       return;
     }
     if (event.type.startsWith("session.execution.")) trace(event.type, {id:event.id ?? null});
-    if (!awaitingTurn) return;
+    if (event.type === "session.execution.started" && backgroundBlocked()) beginWork(state.current);
+    if (!awaitingTurn && !backgroundBlocked()) return;
     if (admissionEvents && ["session.inbox.delivered", "session.execution.succeeded"].includes(event.type)) {
       if (admissionEvents.length < 2048) admissionEvents.push(event);
       return;
@@ -752,7 +779,7 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     if (event.type === "session.inbox.delivered" && event.data.inboxID === inboxID) {
       delivered = true; beginWork(state.current); stage("awaiting_execution"); return;
     }
-    if (event.type === "session.execution.succeeded" && delivered && event.id && !eventIDs.has(event.id)) {
+    if (event.type === "session.execution.succeeded" && (delivered || backgroundBlocked()) && event.id && !eventIDs.has(event.id)) {
       const seq = event.durable?.seq;
       if (Number.isInteger(seq)) {
         if (seq <= lastEventSeq) return;
@@ -760,13 +787,29 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
       }
       eventIDs.add(event.id);
       endWork();
-      awaitingTurn = false; inboxID = null; delivered = false;
+      // A delivered continuation which legitimately yielded to native work
+      // is not a failed close attempt. The global dispatch budget still counts it.
+      if (delivered && backgroundBlocked()) state.attempts=Math.max(0,state.attempts-1);
+      // A success preceding delivery must not retire an already admitted
+      // inbox item (e.g. background work observed during synthetic admission).
+      if (delivered) { awaitingTurn = false; inboxID = null; delivered = false; }
       if (eventIDs.size > 2048) eventIDs.delete(eventIDs.values().next().value);
+      if (backgroundJobs.length) {
+        pendingDispatch=false;
+        stage("waiting_for_background");
+        void save().catch(error=>log.error(error));
+        return;
+      }
+      if (backgroundSettling) {
+        backgroundSettling=false;
+        stage("background_completed");
+        void save().catch(error=>log.error(error));
+      }
       schedule();
     }
   }
   return {
-    init, start, resume, onEvent, snapshot, dispatch, poll, reminder,
+    init, start, resume, onIdle, onEvent, snapshot, dispatch, poll, reminder,
     async progress(epicID,signal) {
       const view=await inspectEpic(bd,epicID,signal);
       checkpoint();
@@ -1063,7 +1106,7 @@ export default {
     readDashboard=async sessionID=>{
       const info=await ctx.session.get({sessionID});
       if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
-      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.0"};
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.1"};
     };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
@@ -1194,6 +1237,10 @@ export default {
       // before tool-result persistence, not regenerated in this request.
       if(diagnose)diagnose(event,JSON.stringify(event.messages?.at(-1)??null).includes("[Beads automation reminder; not a new user request]"));
     });
+    // Unlike execution success, this hook distinguishes a true idle boundary
+    // from a turn that ended while shell/subagent/etc. work is still running.
+    try { await ctx.session.hook("experimental.idle", event => pilot.onIdle(event)); }
+    catch { console.warn("[Beads] experimental.idle unavailable; native background waiting requires a compatible OpenCode host."); }
     // Ordinary user input keeps OpenCode's steer/queue delivery unchanged.
     await ctx.session.hook("prompt", event => pilot.manualPrompt(event.sessionID));
     if (process.env.BEADS_DISABLE_COMPACT !== "1")
