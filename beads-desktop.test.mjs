@@ -13,7 +13,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 const base={phase:"running",sessionID:"session-a",epicID:"epic",current:"task-a",stage:"awaiting_execution",
   initialized:true,ownsRun:true,currentTask:{title:"Example task",priority:1,status:"in_progress"},
   pendingQuestions:1,questions:[{id:"q1",task:"task-b",kind:"permission",question:"May I migrate?",phase:"pending"}],
-  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.1",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
+  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.2",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
 function harness({response=async()=>({text:JSON.stringify(base)}),command=async()=>({text:'{"phase":"paused"}'})}={}){
   const contributions=new Map(),calls=[],opened=[],toasts=[],cleanups=[],timers=new Map(),effects=[],listeners=new Map();
   let selected,seq=0,contract;

@@ -207,7 +207,7 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_add_subtask(parent_id, title, description, estimated_minutes?)`
 - `beads_report(id, summary, next?)` (native milestone comment)
 - `beads_estimate(id, minutes, reason)` (native effort estimate and history, never deadline)
-- `beads_depend(id, blocker_id)` (planning only)
+- `beads_depend(id, blocker_id)` (guarded planning; see below)
 - `beads_status()` (read-only, actual phase, stage, current task, pause reason and options)
 - `beads_get(id)`
 - `beads_ready(epic_id)` (at most 20 compact entries)
@@ -215,18 +215,45 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_claim(id)`
 - `beads_close(id, reason)`
 - `beads_block(id, reason)`
-- `beads_note(id, note)` (appends, never replaces the description)
+- `beads_note(id, note)` (project-wide append; never replaces the description)
 - `beads_ask_user(id, kind, question)`
-- `beads_comment(id, text)` (agent-marked)
+- `beads_comment(id, text)` (project-wide agent-marked append)
 - `beads_comments(id)` (comments and recorded replies)
 - `beads_pending_questions(id?, include_resolved?)`
 - `beads_update(id, title?, description?, acceptance?, priority?)` (only supplied fields)
 - `beads_unblock(id)` (ordinary blocked task, subject to ownership; not a pending or denied question)
 - `beads_prime()` (optional workflow context)
 
-While a run is active, status-changing native tools can modify only its current
-task in the owning session; new work can be created directly under the active epic
-with beads_add, or under the current task with beads_add_subtask. Existing shell/other MCP tools are not sandboxed by this plugin.
+### Tool access policy (v0.7.2)
+
+The current-task guard applies to **execution**, not communication. All tools
+continue to use the configured Beads workspace (including any native Beads
+routing configured by the user). Tool schemas are static, not dependent on
+the current run.
+
+| Operation | While autopilot is armed |
+| --- | --- |
+| Read status, issues, ready work, progress, comments and pending decisions | Any issue in the project; read-only. |
+| `beads_comment`, `beads_note` | Append on any project issue, including other epics, closed, assigned, blocked, and waiting-for-user issues. Any session may record information; no status, priority, assignment or ledger change. |
+| `beads_report`, `beads_estimate`, `beads_update`, `beads_close`, `beads_block`, `beads_claim`, `beads_ask_user`, `beads_unblock` | Current task only, from the owning running session; held/denied decisions remain protected. Claim is an idempotent confirmation, not reassignment. Reports are restricted because they update the progress ledger. |
+| `beads_add`, `beads_add_subtask` | Owner only: create under active epic, eligible open unassigned future parent inside it, or decompose the current assigned task using beads_add_subtask. Closed, held, externally assigned work and ancestors of the currently executing task (except the active epic container) cannot be reorganized. |
+| `beads_depend` | Owner only: add a blocking edge from an open unassigned future work item to another work item in the same epic. No current task, current ancestor, held branch, self or ancestor dependency. Native Beads rejects cycles; the plugin does not pass its cycle-check bypass flags. |
+| `beads_create_epic` | Manual planning only, outside an armed run. |
+
+Comments always carry the `[beads-agent]` prefix, even when their text looks
+like an approval or reply. The question monitor ignores them; notes are not
+question replies. Use `beads_comment` to record findings for a different task
+rather than `beads_report` or calling the shell. Informational writes neither
+wake an idle run nor consume attempts. Dependency and task creation changes
+are handled by the existing Beads readiness checks at the next safe boundary;
+they do not switch or interrupt the executing task immediately.
+
+Paused/stopped/inactive runs retain manual planning and execution behavior;
+pending and denied user decisions still cannot be bypassed through guarded
+tools. The in-memory run/scope checks are repeated before writing after
+asynchronous planning reads; they are not a distributed transaction with
+external bd-board or CLI writes. Existing shell/other MCP tools are not
+sandboxed by this plugin.
 
 The default OpenCode permission policy allows `beads_start`, so the agent can
 start a run when explicitly asked. To require confirmation or block model
@@ -283,7 +310,8 @@ the static compaction guidance hook.
 Create a task with its initial estimate in minutes using `beads_add` or
 `beads_add_subtask`; estimates remain optional for existing integrations.
 Decompose only when useful, keep acceptance criteria on each item, and return
-from the current turn after adding children. At the next safe idle boundary
+from the current turn after adding children to the currently executing task.
+Planning children under an eligible future parent does not release the current task. At the next safe idle boundary
 the autopilot releases the verified parent using a guarded status/assignee
 update, then refreshes Beads and selects the highest-priority ready leaf.
 Once every descendant is closed, the parent can be claimed for final review.
