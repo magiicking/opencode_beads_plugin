@@ -1,6 +1,6 @@
 {
   "name": "@magiicking/opencode-beads-plugin",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "OpenCode V2 Beads integration with deterministic epic-scoped autopilot",
   "type": "module",
   "exports": {

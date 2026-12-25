@@ -221,10 +221,10 @@ The agent gets focused, schema-validated tools, not a generic rewrite API:
 - `beads_comments(id)` (comments and recorded replies)
 - `beads_pending_questions(id?, include_resolved?)`
 - `beads_update(id, title?, description?, acceptance?, priority?)` (only supplied fields)
-- `beads_unblock(id)` (ordinary blocked task, subject to ownership; not a pending or denied question)
+- `beads_unblock(id)` (explicit release of an ordinary technical blocker; see below)
 - `beads_prime()` (optional workflow context)
 
-### Tool access policy (v0.7.2)
+### Tool access policy (v0.7.3)
 
 The current-task guard applies to **execution**, not communication. All tools
 continue to use the configured Beads workspace (including any native Beads
@@ -235,9 +235,10 @@ the current run.
 | --- | --- |
 | Read status, issues, ready work, progress, comments and pending decisions | Any issue in the project; read-only. |
 | `beads_comment`, `beads_note` | Append on any project issue, including other epics, closed, assigned, blocked, and waiting-for-user issues. Any session may record information; no status, priority, assignment or ledger change. |
-| `beads_report`, `beads_estimate`, `beads_update`, `beads_close`, `beads_block`, `beads_claim`, `beads_ask_user`, `beads_unblock` | Current task only, from the owning running session; held/denied decisions remain protected. Claim is an idempotent confirmation, not reassignment. Reports are restricted because they update the progress ledger. |
+| `beads_report`, `beads_estimate`, `beads_update`, `beads_close`, `beads_block`, `beads_claim`, `beads_ask_user` | Current task only, from the owning running session; held/denied decisions remain protected. Claim is an idempotent confirmation, not reassignment. Reports are restricted because they update the progress ledger. |
 | `beads_add`, `beads_add_subtask` | Owner only: create under active epic, eligible open unassigned future parent inside it, or decompose the current assigned task using beads_add_subtask. Closed, held, externally assigned work and ancestors of the currently executing task (except the active epic container) cannot be reorganized. |
 | `beads_depend` | Owner only: add a blocking edge from an open unassigned future work item to another work item in the same epic. No current task, current ancestor, held branch, self or ancestor dependency. Native Beads rejects cycles; the plugin does not pass its cycle-check bypass flags. |
+| `beads_unblock` | Owner only: any ordinary blocked work item inside the active epic, including when current is null. It must be unassigned or assigned to the local Beads actor, and not held by a user decision or inaccessible ancestor. Reopens without claiming; dependencies still control readiness. |
 | `beads_create_epic` | Manual planning only, outside an armed run. |
 
 Comments always carry the `[beads-agent]` prefix, even when their text looks
@@ -247,6 +248,23 @@ rather than `beads_report` or calling the shell. Informational writes neither
 wake an idle run nor consume attempts. Dependency and task creation changes
 are handled by the existing Beads readiness checks at the next safe boundary;
 they do not switch or interrupt the executing task immediately.
+
+**Recovering ordinary blocked work (v0.7.3).** A blocked task is excluded
+from `bd ready`, so requiring it to be the current task for `beads_unblock`
+would deadlock a run in `waiting_for_tasks`. The owning session may explicitly
+call `beads_unblock(id)` once it has verified that the technical blocker is
+resolved. The plugin checks membership by the actual parent tree, rejects
+pending/denied decisions and waiting-for-user labels, and protects foreign
+assignments. For a retained assignment, the current CLI actor is resolved as
+in Beads 1.4.1: BEADS_ACTOR, BD_ACTOR, `bd config get actor --json`, Git
+user.name, USER. Missing/unknown identity or a different assignee is refused.
+This is actor-level ownership, not a distributed lock between sessions
+sharing the same Beads actor. The guarded native update changes only status
+and assignment; the original blocker note and dependency edges remain.
+The monitor re-evaluates `bd ready` and resumes a waiting run when legitimate
+work is ready. It does not automatically clear explicit blocked statuses
+just because dependencies closed, and does not resume a manual pause or stop.
+If another task is executing, it continues until its normal safe boundary.
 
 Paused/stopped/inactive runs retain manual planning and execution behavior;
 pending and denied user decisions still cannot be bypassed through guarded

@@ -170,6 +170,22 @@ export function makeBd(directory, executable = "bd", timeout = 30_000, requireWo
       await json(args,signal);
       return this.get(id,signal);
     },
+    async actor(signal) {
+      // Match the Beads 1.4.1 CLI's actor resolution, with the same cwd/env.
+      // No --actor flag is passed by this adapter. Fail closed if config
+      // cannot be read; never guess that a foreign assignment is ours.
+      signal?.throwIfAborted();
+      if(process.env.BEADS_ACTOR)return process.env.BEADS_ACTOR;
+      if(process.env.BD_ACTOR)return process.env.BD_ACTOR;
+      const config=await json(["config","get","actor"],signal);
+      if(config?.key!=="actor"||typeof config.value!=="string")throw Error("Unexpected bd actor configuration");
+      if(config.value)return config.value;
+      try {
+        const {stdout}=await exec("git",["config","user.name"],{cwd:directory,timeout,signal,windowsHide:true,encoding:"utf8"});
+        if(stdout.trim())return stdout.trim();
+      } catch(error) {signal?.throwIfAborted();}
+      return process.env.USER||null;
+    },
     async unblock(id, issue, signal) {
       await json(["update",idOf(id),"--status=open","--assignee=","--if-status=blocked","--if-assignee="+(issue.assignee||"")],signal);
       return this.get(id,signal);
@@ -998,18 +1014,61 @@ export function createAutopilot({ bd, storage, session, directory, maxTurns = 10
     },
     async unblock(id,sessionID,signal) {
       idOf(id);
-      const token=revision,run=state;
-      return tx(async()=>{
-        if(held(id)) throw Error("Pending or denied user decision: do not bypass it with beads_unblock");
-        if(revision!==token||state!==run)throw Error("Autopilot run changed; retry explicitly");
-        this.assertMutable(id,sessionID);
+      const token=revision,run=state,wasArmed=armed(),current=run?.current;
+      const check=()=>{
+        signal?.throwIfAborted();
+        if(disposed||revision!==token||state!==run||armed()!==wasArmed||(wasArmed&&state.current!==current))
+          throw Error("Autopilot run changed; retry explicitly");
+        if(held(id))throw Error("Pending or denied user decision: do not bypass it with beads_unblock");
+        if(wasArmed&&(state.sessionID!==sessionID||state.phase==="starting"))
+          throw Error("Only the owning session may unblock tasks in the active epic");
+      };
+      const result=await tx(async()=>{
+        check();
+        if(wasArmed) {
+          const epic=await bd.get(run.epicID,signal);
+          const view={epic,...await inspectTree(bd,epic,signal)};
+          check();
+          const item=view.items.get(id);
+          if(!item||!allowedTypes.has(typeOf(item)))
+            throw Error("Unblock target must be a work item in the active epic");
+          if(!eligibleScope(view,id))throw Error("Pending or denied user decision in task ancestry");
+          // Never reopen a held/closed branch indirectly. The target itself
+          // is expected to be blocked; its ancestors must remain available.
+          for(let parent=view.parents.get(id);parent;parent=view.parents.get(parent)){
+            const ancestor=parent===epic.id?epic:view.items.get(parent);
+            if(!availableAncestor(ancestor))throw Error("Unblock the unavailable ancestor first");
+          }
+        }
         const issue=await bd.get(id,signal);
-        if(issue.status!=="blocked"||label(issue)) throw Error("Only ordinary blocked issues can be unblocked");
-        if(revision!==token||state!==run)throw Error("Autopilot run changed; retry explicitly");
-        this.assertMutable(id,sessionID);
-        const result=await bd.unblock(id,issue,signal);
-        await saveQuestions();return result;
+        check();
+        if(issue.status!=="blocked"||label(issue))throw Error("Only ordinary blocked issues can be unblocked");
+        if(wasArmed&&issue.assignee) {
+          const actor=await bd.actor(signal);
+          check();
+          if(!actor||actor==="unknown"||actor!==issue.assignee)
+            throw Error("Cannot unblock a task assigned to another or unknown Beads actor; ask the user to release it");
+        }
+        // Keep the existing atomic status/assignee compare-and-set. Do not
+        // force a claim, touch dependency edges or grant permissions.
+        check();
+        const reopened=await bd.unblock(id,issue,signal);
+        if(reopened.status!=="open"||reopened.assignee||label(reopened))
+          throw Error("Unblock did not produce an open unassigned task; inspect Beads");
+        viewAt=-Infinity;
+        // A task blocked and explicitly reopened before the current turn
+        // finishes must not later be mistaken for an externally changed claim.
+        if(run&&state===run&&state.current===id) {
+          endWork();state.current=null;state.currentAssignee=null;state.attempts=0;
+          await save();
+        }
+        trace("task_unblocked",{task:id});
+        return reopened;
       });
+      // Existing deterministic monitor handles a waiting run. A normal
+      // dispatch still waits for the owning model execution to finish.
+      if(wasArmed&&state===run&&revision===token&&waiting())void poll();
+      return result;
     },
     async commandPause(sessionID, stop = false) {
       if (!state || state.sessionID !== sessionID) throw new Error("No run for this session");
@@ -1188,7 +1247,7 @@ export default {
     readDashboard=async sessionID=>{
       const info=await ctx.session.get({sessionID});
       if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
-      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.2"};
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.3"};
     };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });
@@ -1286,7 +1345,7 @@ export default {
           ({id,include_resolved})=>pilot.questions(id===undefined?undefined:idOf(id)).filter(q=>include_resolved||["creating","pending","resolving"].includes(q.phase))),
         definition("beads_update", "Update only supplied title, description, acceptance or priority fields. During autopilot, only the current task. For discoveries about other tasks use beads_comment.", {id:string,title:string,description:string,acceptance:string,priority:{type:"integer",minimum:0,maximum:4}}, ["id"],
           ({id,...fields},c)=>bd.update(pilot.assertMutable(id,c.sessionID),fields,c.signal)),
-        definition("beads_unblock", "Reopen an ordinary blocked task and release its assignment. During autopilot, only the owning session's current task. Cannot bypass pending or denied user decisions.", {id:string}, ["id"],
+        definition("beads_unblock", "Explicitly reopen an ordinary blocked task once its technical blocker is resolved. During autopilot, the owning session may reopen any work item in the active epic, including while waiting_for_tasks with no current task, if unassigned or assigned to the local Beads actor. Does not claim it or bypass dependencies or pending/denied user decisions.", {id:string}, ["id"],
           ({id},c)=>pilot.unblock(id,c.sessionID,c.signal)),
         definition("beads_prime", "Read Beads workflow and command reference when needed.", {}, [],
           (_,c) => bd.raw(["prime"],c.signal)),

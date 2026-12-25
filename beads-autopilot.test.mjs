@@ -5,6 +5,7 @@ import plugin, { createAutopilot, inspectEpic, makeBd, assertDescendantsClosed, 
 import { mkdtemp, mkdir, rm, writeFile, readFile, chmod, cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const epic = id => ({id,issue_type:"epic",status:"open",title:id});
@@ -27,7 +28,8 @@ function fixture({maxAttempts=3,maxTurns=100,waitTimeoutMs=3600000,verifyNoGoal,
       for(const [a,b] of dependencies)if(a===x)walk(b);
     };walk(blocker);dependencies.push([id,blocker]);},
     async block(id,reason){const i=map.get(id);i.status="blocked";i.notes=reason;},
-    async unblock(id){const i=map.get(id);i.status="open";i.assignee="";return {...i};},
+    async actor(){return "agent";},
+    async unblock(id,issue){const i=map.get(id);assert.equal(i.status,"blocked");assert.equal(i.assignee||"",issue.assignee||"");i.status="open";i.assignee="";return {...i};},
     async waitingStatus(){return "blocked";},
     async setWaiting(id,status,assignee){const i=map.get(id);assert.equal(i.assignee,assignee);i.status=status;i.assignee="";i.labels=["waiting-for-user"];},
     async resolveWaiting(id,status,approved){const i=map.get(id);assert.equal(i.status,status);assert.equal(i.assignee,"");i.status=approved?"open":"blocked";i.labels=[];},
@@ -301,6 +303,78 @@ test("planning aborts if run changes during scope lookup",async()=>{
     await until(()=>entered);await f.p.commandPause(S);release();
     await assert.rejects(request,/unchanged run/);assert.equal(f.map.has(B+".1"),false);
     assert.equal(f.p.snapshot().phase,"paused");
+  }finally{f.p.dispose()}
+});
+test("owner can reopen old assigned blocked task with current null, then monitor claims it",async()=>{
+  const f=fixture({items:[task(A,"blocked",{assignee:"agent"})]});try{
+    await start(f);
+    assert.equal(f.p.snapshot().phase,"waiting_for_tasks");assert.equal(f.p.snapshot().current,null);
+    assert.equal(f.run().length,0);
+    const reopened=await f.p.unblock(A,S);
+    assert.equal(reopened.status,"open");assert.equal(reopened.assignee,"");
+    await until(()=>f.run().length===1);
+    assert.equal(f.p.snapshot().current,A);assert.deepEqual(f.claims,[A]);
+    assert.equal(f.map.get(A).status,"in_progress");assert.equal(f.p.snapshot().phase,"running");
+  }finally{f.p.dispose()}
+});
+test("unblock only owner, ordinary work inside epic, no foreign assignment or held label",async()=>{
+  const f=fixture({items:[task(A,"blocked"),task(B,"blocked",{assignee:"other"}),task("held","blocked",{labels:["waiting-for-user"]}),task("done","closed"),epic(N)],nested:{[N]:[task("child-blocked","blocked")]}});try{
+    f.map.set("outside",task("outside","blocked"));
+    await start(f);
+    assert.equal(f.p.snapshot().phase,"waiting_for_tasks");
+    await assert.rejects(f.p.unblock(A,"another-session"),/owning session/);
+    await assert.rejects(f.p.unblock(B,S),/another or unknown Beads actor/);
+    await assert.rejects(f.p.unblock("held",S),/ordinary blocked/);
+    await assert.rejects(f.p.unblock("done",S),/ordinary blocked/);
+    await assert.rejects(f.p.unblock("outside",S),/active epic/);
+    await assert.rejects(f.p.unblock(N,S),/work item/);
+    f.map.get(N).status="blocked";
+    await assert.rejects(f.p.unblock("child-blocked",S),/ancestor/);
+    f.map.get(N).status="open";
+    const reopened=await f.p.unblock("child-blocked",S);
+    assert.equal(reopened.status,"open");
+    await until(()=>f.run().length===1);
+    assert.equal(f.p.snapshot().current,"child-blocked");
+    assert.equal(f.map.get(B).assignee,"other");assert.equal(f.map.get("held").status,"blocked");
+  }finally{f.p.dispose()}
+});
+test("unblocking does not bypass dependencies or auto-reopen remaining blocked tasks",async()=>{
+  const f=fixture({items:[task(A,"blocked",{assignee:"agent"}),task(B,"blocked")]});try{
+    await f.bd.depend(A,B);
+    await start(f);
+    await f.p.unblock(A,S);await f.p.poll();await sleep(20);
+    assert.equal(f.p.snapshot().phase,"waiting_for_tasks");assert.equal(f.run().length,0);
+    assert.equal(f.map.get(B).status,"blocked");
+    await f.p.unblock(B,S);await until(()=>f.run().length===1);
+    assert.equal(f.p.snapshot().current,B);assert.deepEqual(f.claims,[B]);
+    await f.p.closeTask(B,"Resolved",S);f.done();await until(()=>f.run().length===2);
+    assert.equal(f.p.snapshot().current,A);
+  }finally{f.p.dispose()}
+});
+test("reopening a blocked current task before turn end releases cursor without duplicate dispatch",async()=>{
+  const f=fixture({items:[task(A)]});try{
+    await start(f);
+    await f.p.blockTask(A,"Technical blocker",S);
+    await f.p.unblock(A,S);
+    assert.equal(f.p.snapshot().current,null);
+    assert.equal(f.map.get(A).status,"open");assert.equal(f.run().length,1);
+    f.done();await until(()=>f.run().length===2);
+    assert.deepEqual(f.claims,[A,A]);assert.equal(f.p.snapshot().phase,"running");
+  }finally{f.p.dispose()}
+});
+test("unblock while running does not interrupt current work; pause during actor lookup prevents write",async()=>{
+  const f=fixture({items:[task(A),task(B,"blocked",{assignee:"agent"})]});try{
+    await start(f);await f.p.unblock(B,S);
+    assert.equal(f.p.snapshot().current,A);assert.equal(f.run().length,1);
+    f.map.get(B).status="blocked";f.map.get(B).assignee="agent";
+    let release,entered=false;
+    f.bd.actor=async()=>{entered=true;await new Promise(r=>release=r);return "agent";};
+    const request=f.p.unblock(B,S);await until(()=>entered);await f.p.commandPause(S);release();
+    await assert.rejects(request,/run changed/);
+    assert.equal(f.map.get(B).status,"blocked");assert.equal(f.run().length,1);
+    // Explicit manual reopening while paused never resumes autopilot.
+    await f.p.unblock(B,S);await f.p.poll();await sleep(20);
+    assert.equal(f.map.get(B).status,"open");assert.equal(f.p.snapshot().phase,"paused");assert.equal(f.run().length,1);
   }finally{f.p.dispose()}
 });
 test("completion arriving during dispatch is not lost",async()=>{
@@ -729,7 +803,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
       const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
-      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.2");
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.3");
       await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
       await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();
@@ -844,6 +918,40 @@ else process.exit(8);
     assert.ok(args[3].includes("--if-assignee=agent"));assert.ok(args[3].includes("--assignee="));
     assert.ok(args[4].includes("--if-status=blocked"));assert.ok(args[4].includes("--remove-label=waiting-for-user"));
   }finally{await rm(dir,{recursive:true,force:true})}
+});
+test("unblock adapter resolves configured actor and uses guarded update", {skip:process.platform==="win32"},async()=>{
+  const directory=await mkdtemp(join(tmpdir(),"beads-unblock-cli-"));
+  const oldPrimary=process.env.BEADS_ACTOR,oldDeprecated=process.env.BD_ACTOR;
+  try{
+    const exe=join(directory,"fake-bd");
+    await writeFile(exe,"#!"+process.execPath+"\n"+`
+const fs=require("node:fs"),args=process.argv.slice(2);
+fs.appendFileSync("calls.jsonl",JSON.stringify(args)+"\\n");
+if(args[0]==="config")console.log(JSON.stringify({key:"actor",value:fs.existsSync("empty-actor")?"":"configured-actor"}));
+else if(args[0]==="update")console.log("{}");
+else if(args[0]==="show")console.log(JSON.stringify([{id:args[1],issue_type:"task",status:"open",title:"A",assignee:""}]));
+else process.exit(8);
+`);
+    await chmod(exe,0o755);
+    const bd=makeBd(directory,exe);
+    delete process.env.BEADS_ACTOR;delete process.env.BD_ACTOR;
+    assert.equal(await bd.actor(),"configured-actor");
+    process.env.BD_ACTOR="deprecated";assert.equal(await bd.actor(),"deprecated");
+    process.env.BEADS_ACTOR="primary";assert.equal(await bd.actor(),"primary");
+    await bd.unblock(A,{status:"blocked",assignee:"configured-actor"});
+    const written=await calls(directory);
+    assert.deepEqual(written[0],["config","get","actor","--json"]);
+    assert.deepEqual(written[1],["update",A,"--status=open","--assignee=","--if-status=blocked","--if-assignee=configured-actor","--json"]);
+    delete process.env.BEADS_ACTOR;delete process.env.BD_ACTOR;
+    execFileSync("git",["init","-q"],{cwd:directory});
+    execFileSync("git",["config","user.name","AAKlimov"],{cwd:directory});
+    await writeFile(join(directory,"empty-actor"),"1");
+    assert.equal(await bd.actor(),"AAKlimov");
+  }finally{
+    if(oldPrimary===undefined)delete process.env.BEADS_ACTOR;else process.env.BEADS_ACTOR=oldPrimary;
+    if(oldDeprecated===undefined)delete process.env.BD_ACTOR;else process.env.BD_ACTOR=oldDeprecated;
+    await rm(directory,{recursive:true,force:true});
+  }
 });
 test("manual pause during comment query prevents reopening and wake",async()=>{
   const f=fixture({items:[task(A)]});let release;
