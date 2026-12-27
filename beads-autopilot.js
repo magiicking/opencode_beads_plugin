@@ -1247,7 +1247,7 @@ export default {
     readDashboard=async sessionID=>{
       const info=await ctx.session.get({sessionID});
       if(!samePath(info.location?.directory,directory)) throw Error("Session is not in this Beads project");
-      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.7.3"};
+      return {...await pilot.dashboard(sessionID),initialized:bd.initialized(),goalTools:goalMode,cacheDiagnostics,pluginVersion:"0.8.0"};
     };
     async function initializeForSession(sessionID, signal) {
       const info = await ctx.session.get({ sessionID });

@@ -803,7 +803,7 @@ test("packaged server RPC and TUI listener deliver visible status without genera
       assert.match(toasts[0].message,/inactive/);assert.equal(messages.length,0);
       assert.equal(JSON.parse((await handlers.status({})).text).phase,"inactive");
       const dashboard=JSON.parse((await handlers.dashboard({sessionID:S})).text);
-      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.7.3");
+      assert.equal(dashboard.phase,"inactive");assert.deepEqual(dashboard.questions,[]);assert.equal(dashboard.pluginVersion,"0.8.0");
       await assert.rejects(handlers.dashboard({sessionID:"outside"}),/not in this Beads project/);
       await assert.rejects(handlers.command({name:"beads-init",sessionID:"outside",text:""}),/root session/);
       await keymap.commands.find(c=>c.slash.name==="beads-status").run();

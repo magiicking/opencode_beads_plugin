@@ -3,7 +3,7 @@
 The original `beads.js` remains unchanged for legacy OpenCode. The new
 `beads-autopilot.js` uses OpenCode's V2 server plugin API. It is a standalone
 server entry with no additional runtime npm dependencies and does not require MCP.
-The V2 package exports a TUI companion, an Electron Desktop 2.5.x GUI companion, and RPC for direct command results.
+The V2 package exports a TUI companion, a native Rune Desktop 2.6.7 GUI companion, and RPC for direct command results.
 
 ## Install
 
@@ -41,7 +41,7 @@ installed package. Remove or move any previously copied
 `beads-autopilot.js` files out of global/project plugin directories before
 using package installation, to avoid loading two copies.
 
-The package exports the V2 server plugin and its TUI and Electron Desktop companions; the legacy V1 file is excluded. No runtime npm dependencies
+The package exports the V2 server plugin and its TUI and native Rune Desktop companions; the legacy V1 file is excluded. No runtime npm dependencies
 or npm registry publication are needed. Direct file discovery in
 `.opencode/plugins/` remains supported, but manually copied files do not
 automatically track GitHub. Do not copy the legacy V1 `beads.js` alongside it.
@@ -392,19 +392,42 @@ before dispatch. The live smoke test includes the real nested CLI workflow;
 run `npm run test:opencode` with OpenCode 2.5.0 and Beads on PATH. The
 v0.7.0 unit/mocked GUI suite is not a real Desktop or bd-board process test.
 
-## OpenCode Desktop 2.5.x (v0.7.0)
+## OpenCode Desktop 2.6.7 (Rune, v0.8.0)
 
-This release targets the Electron GUI SDK at the upstream OpenCode **v2.5.0**
-tag. The server and TUI entries are unchanged in purpose. The package now
-exports a self-contained CommonJS GUI bundle via `./gui-experimental`.
-There is no extra npm build step and no separate package installation.
-The newer experimental native/Rune GUI host instead requires a TOML manifest;
-that incompatible host is not supported by this bundle.
+OpenCode 2.6.7 uses the Rust/Rune native GUI runtime instead of the Electron
+`@opencode/plugin/gui` / SolidJS runtime. An Electron JavaScript entry is no
+longer a valid GUI plugin; this is why the Beads side panel disappeared after
+upgrading the Desktop app. The V2 server and TUI entries remain unchanged.
+The package now exports `./gui-experimental` directly to `gui/plugin.toml`,
+which loads the CommonJS Psychoscript `gui/init.js` (contract 1.22). No build
+step, separate GUI installation, network permission or extra LLM request is
+needed. It uses only the native `server-rpc` capability to read Beads and
+invoke its existing authenticated server commands.
+
+The upstream [2.6.7 plugin SDK](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/plugin/README.md)
+requires a single GUI export, so one package cannot auto-load both GUI
+formats. **Electron Desktop 2.5.x** users can pin the preceding package:
+
+```json
+{
+  "plugins": ["github:magiicking/opencode_beads_plugin#2a4845436dacb98d462e7895edf44c84fc3e9af7"]
+}
+```
+
+Replace the existing Beads entry; do not install both versions. The old GUI
+source remains in the current package under `./gui-electron-legacy`, but the
+host does not automatically load it. Upgrade to 2.6.7 and use `#main` for the
+new GUI and future package updates.
 
 In Desktop, install/update the GitHub package as above in opencode.json(c),
 then restart the server and Desktop to load the updated GUI. In
-Settings > Extensions > Plugins verify Beads is enabled (if your build
-exposes this page). You do **not** need cli.json for Desktop.
+Settings > Extensions > Plugins verify Beads is enabled. Accept the Native
+Desktop trust prompt for Beads (the declared `server-rpc` capability). The
+app may ask again after package updates. You do **not** need cli.json for
+Desktop. If the panel is still absent, `opencode-desktop --plugin-index`
+reports the native plugin source, load state and contributions; if that
+command is not on PATH, use the installed Desktop executable. Check whether
+`beads-autopilot` is listed and whether the package was updated to 0.8.0.
 
 Open a project session and type `/beads-status` or `/beads-dashboard`.
 Alternatively use the Beads entry in the side-panel + menu, the command
@@ -433,11 +456,12 @@ configurable pollIntervalMs; closing the panel does not stop the autopilot.
 Tasks and question comments remain plain text; reply in bd-board as described
 above. If a command times out, inspect actual state before retrying.
 
-Testing: `npm test` exercises the server, CJS package contract, a mocked
-v2.5.0 Desktop host, actual RPC payloads, stale response cancellation,
-notices and ownership controls. Run `npm run test:opencode` for the
-real server/bd smoke test. Manual live Desktop verification is still
-required on Windows; the test harness is not a running Electron app.
+Testing: `npm test` exercises the server, CJS package contract, mocked
+Electron and Rune (v2.6.7) contracts, actual RPC payload shapes, stale response
+rejection, scoped notices, reconnect, polling and ownership controls. Run
+`npm run test:opencode` for the real server/bd smoke test. Manual live
+Desktop verification is still required on Windows; the unit tests do not
+run the actual native app.
 
 ## Status and diagnostics (v0.5.0)
 

@@ -1,0 +1,7 @@
+id = "beads-autopilot"
+name = "Beads"
+version = "0.8.0"
+contract = "1.22"
+description = "Beads autopilot dashboard and session commands"
+entry = "init.js"
+capabilities = ["server-rpc"]

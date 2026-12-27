@@ -1,27 +1,29 @@
 {
   "name": "@magiicking/opencode-beads-plugin",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "OpenCode V2 Beads integration with deterministic epic-scoped autopilot",
   "type": "module",
   "exports": {
     ".": "./beads-autopilot.js",
     "./tui": "./beads-tui.js",
     "./rpc": "./beads-rpc.js",
-    "./gui-experimental": "./beads-desktop.cjs"
+    "./gui-experimental": "./gui/plugin.toml",
+    "./gui-electron-legacy": "./beads-desktop.cjs"
   },
   "files": [
     "beads-autopilot.js",
     "AUTOPILOT.md",
     "beads-tui.js",
     "beads-rpc.js",
-    "beads-desktop.cjs"
+    "beads-desktop.cjs",
+    "gui"
   ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/magiicking/opencode_beads_plugin.git"
   },
   "scripts": {
-    "test": "node --test beads-autopilot.test.mjs beads-desktop.test.mjs",
+    "test": "node --test beads-autopilot.test.mjs beads-desktop.test.mjs beads-rune.test.mjs",
     "test:opencode": "node beads-opencode.smoke.mjs"
   },
   "engines": {

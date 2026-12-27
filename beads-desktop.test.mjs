@@ -13,7 +13,7 @@ const flush=()=>new Promise(r=>setImmediate(r));
 const base={phase:"running",sessionID:"session-a",epicID:"epic",current:"task-a",stage:"awaiting_execution",
   initialized:true,ownsRun:true,currentTask:{title:"Example task",priority:1,status:"in_progress"},
   pendingQuestions:1,questions:[{id:"q1",task:"task-b",kind:"permission",question:"May I migrate?",phase:"pending"}],
-  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.7.3",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
+  pollIntervalMs:15000,lastPoll:"2026-12-21T00:00:00Z",pluginVersion:"0.8.0",manualPromptCount:2,lastManualPromptAt:"2026-12-22T13:00:00Z",cacheDiagnostics:true};
 function harness({response=async()=>({text:JSON.stringify(base)}),command=async()=>({text:'{"phase":"paused"}'})}={}){
   const contributions=new Map(),calls=[],opened=[],toasts=[],cleanups=[],timers=new Map(),effects=[],listeners=new Map();
   let selected,seq=0,contract;
@@ -58,7 +58,7 @@ function harness({response=async()=>({text:JSON.stringify(base)}),command=async(
   return {contributions,calls,opened,toasts,timers,listeners,contract,cmd,session,switchTo,panel,renderAgain,textTree,dispose};
 }
 test("desktop package exports Electron CJS bundle with exact portable RPC contract",()=>{
-  assert.equal(manifest.exports["./gui-experimental"],"./beads-desktop.cjs");
+  assert.equal(manifest.exports["./gui-electron-legacy"],"./beads-desktop.cjs");
   assert.ok(manifest.files.includes("beads-desktop.cjs"));
   const h=harness();
   try{assert.deepEqual(plain(h.contract),plain(portable));assert.equal(h.contributions.get("Command").length,7);}
